@@ -112,7 +112,7 @@ struct Mandate {
 | 0 | вызывает keeper | `NotKeeper` |
 | 0 | не пауза | `EnforcedPause` |
 | 1 | мандат существует | `MandateNotFound` |
-| 2 | статус не `Cancelled` | `MandateCancelled` |
+| 2 | статус не `Cancelled` | `MandateIsCancelled` |
 | 3 | статус не `Exhausted` | `ChargesExhausted` |
 | 4 | токен всё ещё в белом списке | `TokenNotAllowed` |
 | 5 | `block.timestamp < expiry` | `MandateExpired` |
