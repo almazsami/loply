@@ -18,7 +18,7 @@ contract TokensTest is Base {
         vm.prank(admin);
         mandates.setTokenAllowed(token, true);
         vm.prank(payer);
-        id = mandates.createMandate(token, CAP, PERIOD, 0, uint40(block.timestamp + 365 days), CHECKOUT);
+        id = mandates.createMandate(token, CAP, CAP, PERIOD, 0, uint40(block.timestamp + 365 days), CHECKOUT);
     }
 
     function test_NoReturnTokenCharges() public {
@@ -41,7 +41,7 @@ contract TokensTest is Base {
         FalseReturnToken t = new FalseReturnToken();
         uint256 id = _mandateFor(address(t));
         expectChargeRevert(id, CAP, LoplyMandates.TransferFailed.selector);
-        assertEq(mandates.getMandate(id).chargesDone, 0);
+        assertEq(mandates.getMandate(id).cyclesDone, 0);
 
         t.mint(payer, CAP);
         vm.prank(payer);
@@ -96,7 +96,7 @@ contract TokensTest is Base {
         vm.prank(address(t));
         mandates.charge(id, CAP, REF);
         assertFalse(t.reenterSucceeded());
-        assertEq(mandates.getMandate(other).chargesDone, 0);
+        assertEq(mandates.getMandate(other).cyclesDone, 0);
         assertEq(t.balanceOf(treasury), CAP);
     }
 
@@ -110,7 +110,8 @@ contract TokensTest is Base {
         bytes memory ret = wallet.call(
             address(mandates),
             abi.encodeCall(
-                LoplyMandates.createMandate, (address(t), CAP, PERIOD, 0, uint40(block.timestamp + 365 days), CHECKOUT)
+                LoplyMandates.createMandate,
+                (address(t), CAP, CAP, PERIOD, 0, uint40(block.timestamp + 365 days), CHECKOUT)
             )
         );
         uint256 id = abi.decode(ret, (uint256));

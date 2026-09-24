@@ -18,21 +18,21 @@ contract PayerTest is Base {
 
     function test_CreateStoresMandateAndEmitsEvent() public {
         vm.expectEmit(address(mandates));
-        emit LoplyMandates.MandateCreated(1, payer, address(usdt), CAP, PERIOD, 12, expiry, CHECKOUT);
+        emit LoplyMandates.MandateCreated(1, payer, address(usdt), CAP, CAP, PERIOD, 12, expiry, CHECKOUT);
         vm.prank(payer);
-        uint256 id = mandates.createMandate(address(usdt), CAP, PERIOD, 12, expiry, CHECKOUT);
+        uint256 id = mandates.createMandate(address(usdt), CAP, CAP, PERIOD, 12, expiry, CHECKOUT);
 
         assertEq(id, 1);
         assertEq(mandates.mandateCount(), 1);
         LoplyMandates.Mandate memory m = mandates.getMandate(id);
         assertEq(m.payer, payer);
         assertEq(m.token, address(usdt));
-        assertEq(m.maxAmountPerCharge, CAP);
+        assertEq(m.capPerPeriod, CAP);
         assertEq(m.period, PERIOD);
-        assertEq(m.maxCharges, 12);
-        assertEq(m.chargesDone, 0);
+        assertEq(m.maxCycles, 12);
+        assertEq(m.cyclesDone, 0);
         assertEq(m.expiry, expiry);
-        assertEq(m.lastChargedAt, 0);
+        assertEq(m.windowStart, 0);
         assertEq(uint8(m.status), uint8(LoplyMandates.MandateStatus.Active));
     }
 
@@ -45,45 +45,48 @@ contract PayerTest is Base {
     function test_CreateRejectsTokenNotWhitelisted() public {
         vm.expectRevert(LoplyMandates.TokenNotAllowed.selector);
         vm.prank(payer);
-        mandates.createMandate(makeAddr("random"), CAP, PERIOD, 0, expiry, CHECKOUT);
+        mandates.createMandate(makeAddr("random"), CAP, CAP, PERIOD, 0, expiry, CHECKOUT);
     }
 
     function test_CreateRejectsZeroCap() public {
         vm.expectRevert(LoplyMandates.InvalidCap.selector);
         vm.prank(payer);
-        mandates.createMandate(address(usdt), 0, PERIOD, 0, expiry, CHECKOUT);
+        mandates.createMandate(address(usdt), CAP, 0, PERIOD, 0, expiry, CHECKOUT);
     }
 
     function test_CreateRejectsCapAboveUint96() public {
         vm.expectRevert(LoplyMandates.InvalidCap.selector);
         vm.prank(payer);
-        mandates.createMandate(address(usdt), uint256(type(uint96).max) + 1, PERIOD, 0, expiry, CHECKOUT);
+        mandates.createMandate(
+            address(usdt), type(uint96).max, uint256(type(uint96).max) + 1, PERIOD, 0, expiry, CHECKOUT
+        );
     }
 
     function test_CreateAcceptsCapAtUint96Max() public {
         vm.prank(payer);
-        uint256 id = mandates.createMandate(address(usdt), type(uint96).max, PERIOD, 0, expiry, CHECKOUT);
-        assertEq(mandates.getMandate(id).maxAmountPerCharge, type(uint96).max);
+        uint256 id =
+            mandates.createMandate(address(usdt), type(uint96).max, type(uint96).max, PERIOD, 0, expiry, CHECKOUT);
+        assertEq(mandates.getMandate(id).capPerPeriod, type(uint96).max);
     }
 
     // §7 #13
     function test_PeriodBelowOneDayReverts() public {
         vm.expectRevert(LoplyMandates.PeriodTooShort.selector);
         vm.prank(payer);
-        mandates.createMandate(address(usdt), CAP, 1 days - 1, 0, expiry, CHECKOUT);
+        mandates.createMandate(address(usdt), CAP, CAP, 1 days - 1, 0, expiry, CHECKOUT);
     }
 
     function test_PeriodExactlyOneDayAccepted() public {
         vm.prank(payer);
-        mandates.createMandate(address(usdt), CAP, 1 days, 0, expiry, CHECKOUT);
+        mandates.createMandate(address(usdt), CAP, CAP, 1 days, 0, expiry, CHECKOUT);
     }
 
     function test_CreateRejectsExpiryNowOrPast() public {
         vm.startPrank(payer);
         vm.expectRevert(LoplyMandates.InvalidExpiry.selector);
-        mandates.createMandate(address(usdt), CAP, PERIOD, 0, uint40(block.timestamp), CHECKOUT);
+        mandates.createMandate(address(usdt), CAP, CAP, PERIOD, 0, uint40(block.timestamp), CHECKOUT);
         vm.expectRevert(LoplyMandates.InvalidExpiry.selector);
-        mandates.createMandate(address(usdt), CAP, PERIOD, 0, uint40(block.timestamp - 1), CHECKOUT);
+        mandates.createMandate(address(usdt), CAP, CAP, PERIOD, 0, uint40(block.timestamp - 1), CHECKOUT);
         vm.stopPrank();
     }
 
@@ -92,7 +95,7 @@ contract PayerTest is Base {
         mandates.pause();
         vm.expectRevert(Pausable.EnforcedPause.selector);
         vm.prank(payer);
-        mandates.createMandate(address(usdt), CAP, PERIOD, 0, expiry, CHECKOUT);
+        mandates.createMandate(address(usdt), CAP, CAP, PERIOD, 0, expiry, CHECKOUT);
     }
 
     // --- Scenario 1–3 -------------------------------------------------------
@@ -106,7 +109,7 @@ contract PayerTest is Base {
         vm.warp(block.timestamp + PERIOD);
         charge(id, CAP);
         assertEq(usdt.balanceOf(treasury), 2 * CAP + 4 * ONE);
-        assertEq(uint8(status(id)), uint8(LoplyMandates.MandateStatus.Exhausted));
+        assertEq(uint8(status(id)), uint8(LoplyMandates.MandateStatus.Active));
         vm.warp(block.timestamp + PERIOD);
         expectChargeRevert(id, CAP, LoplyMandates.ChargesExhausted.selector);
     }
@@ -147,12 +150,13 @@ contract PayerTest is Base {
         vm.stopPrank();
     }
 
-    function test_CancelExhaustedReverts() public {
+    function test_CancelAfterAllCyclesUsedIsAllowed() public {
         uint256 id = create(1);
         charge(id, CAP);
-        vm.expectRevert(LoplyMandates.MandateNotActive.selector);
+        vm.warp(block.timestamp + PERIOD);
         vm.prank(payer);
         mandates.cancelByPayer(id);
+        assertEq(uint8(status(id)), uint8(LoplyMandates.MandateStatus.Cancelled));
     }
 
     function test_CancelUnknownReverts() public {
@@ -202,7 +206,7 @@ contract PayerTest is Base {
             vm.prank(others[i]);
             mandates.updateCap(id, CAP * 100);
         }
-        assertEq(mandates.getMandate(id).maxAmountPerCharge, CAP);
+        assertEq(mandates.getMandate(id).capPerPeriod, CAP);
     }
 
     function test_UpdateCapRejectsInvalid() public {
@@ -221,7 +225,7 @@ contract PayerTest is Base {
         mandates.pause();
         vm.prank(payer);
         mandates.updateCap(id, ONE);
-        assertEq(mandates.getMandate(id).maxAmountPerCharge, ONE);
+        assertEq(mandates.getMandate(id).capPerPeriod, ONE);
     }
 
     function test_UpdateCapDoesNotTouchOtherFields() public {
@@ -233,11 +237,11 @@ contract PayerTest is Base {
         LoplyMandates.Mandate memory afterUpdate = mandates.getMandate(id);
         assertEq(afterUpdate.payer, before.payer);
         assertEq(afterUpdate.token, before.token);
-        assertEq(afterUpdate.lastChargedAt, before.lastChargedAt);
+        assertEq(afterUpdate.windowStart, before.windowStart);
         assertEq(afterUpdate.period, before.period);
-        assertEq(afterUpdate.chargesDone, before.chargesDone);
+        assertEq(afterUpdate.cyclesDone, before.cyclesDone);
         assertEq(afterUpdate.expiry, before.expiry);
-        assertEq(afterUpdate.maxCharges, before.maxCharges);
+        assertEq(afterUpdate.maxCycles, before.maxCycles);
         assertEq(uint8(afterUpdate.status), uint8(before.status));
     }
 }

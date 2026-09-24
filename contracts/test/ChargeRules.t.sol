@@ -25,7 +25,7 @@ contract ChargeRulesTest is Base {
         uint256 id = create(0);
         charge(id, CAP);
         vm.warp(block.timestamp + PERIOD - 1);
-        expectChargeRevert(id, CAP, LoplyMandates.TooEarly.selector);
+        expectChargeRevert(id, CAP, LoplyMandates.PeriodLimitExceeded.selector);
     }
 
     // 4
@@ -34,7 +34,7 @@ contract ChargeRulesTest is Base {
         charge(id, CAP);
         vm.warp(block.timestamp + PERIOD);
         charge(id, CAP);
-        assertEq(mandates.getMandate(id).chargesDone, 2);
+        assertEq(mandates.getMandate(id).cyclesDone, 2);
     }
 
     // 5
@@ -46,13 +46,15 @@ contract ChargeRulesTest is Base {
     }
 
     // 6
-    function test_LastAllowedChargeExhaustsMandate() public {
+    // Exhaustion is a condition, not a status: the last cycle stays open for top-ups.
+    function test_LastAllowedCycleStaysActiveUntilNextWindow() public {
         uint256 id = create(2);
+        charge(id, CAP);
+        vm.warp(block.timestamp + PERIOD);
         charge(id, CAP);
         assertEq(uint8(status(id)), uint8(LoplyMandates.MandateStatus.Active));
         vm.warp(block.timestamp + PERIOD);
-        charge(id, CAP);
-        assertEq(uint8(status(id)), uint8(LoplyMandates.MandateStatus.Exhausted));
+        expectChargeRevert(id, CAP, LoplyMandates.ChargesExhausted.selector);
     }
 
     // 7
@@ -79,7 +81,7 @@ contract ChargeRulesTest is Base {
         fund(poor, CAP - 1);
         uint256 id = createFor(poor, CAP, 0);
         expectChargeRevert(id, CAP, LoplyMandates.TransferFailed.selector);
-        assertEq(mandates.getMandate(id).chargesDone, 0);
+        assertEq(mandates.getMandate(id).cyclesDone, 0);
     }
 
     // 10
@@ -94,7 +96,7 @@ contract ChargeRulesTest is Base {
         vm.prank(payer);
         usdt.approve(address(mandates), CAP);
         charge(id, CAP);
-        assertEq(mandates.getMandate(id).chargesDone, 1);
+        assertEq(mandates.getMandate(id).cyclesDone, 1);
     }
 
     // 11
@@ -128,7 +130,7 @@ contract ChargeRulesTest is Base {
     function test_FirstChargeAllowedRightAfterCreation() public {
         uint256 id = create(0);
         charge(id, CAP);
-        assertEq(mandates.getMandate(id).lastChargedAt, block.timestamp);
+        assertEq(mandates.getMandate(id).windowStart, block.timestamp);
     }
 
     function test_UnknownMandateReverts() public {
@@ -145,7 +147,7 @@ contract ChargeRulesTest is Base {
     function test_ChargeEmitsEventWithRefAndTreasury() public {
         uint256 id = create(0);
         vm.expectEmit(address(mandates));
-        emit LoplyMandates.Charged(id, payer, address(usdt), treasury, CAP, 1, REF);
+        emit LoplyMandates.Charged(id, payer, address(usdt), treasury, CAP, 1, CAP, REF);
         charge(id, CAP);
     }
 
@@ -156,7 +158,7 @@ contract ChargeRulesTest is Base {
         vm.warp(late);
         charge(id, CAP);
         vm.warp(late + PERIOD - 1);
-        expectChargeRevert(id, CAP, LoplyMandates.TooEarly.selector);
+        expectChargeRevert(id, CAP, LoplyMandates.PeriodLimitExceeded.selector);
     }
 
     function test_CounterCeilingStopsUnlimitedMandate() public {
@@ -166,7 +168,7 @@ contract ChargeRulesTest is Base {
         uint256 word = uint256(vm.load(address(mandates), slot2));
         word |= uint256(type(uint16).max) << 232;
         vm.store(address(mandates), slot2, bytes32(word));
-        assertEq(mandates.getMandate(id).chargesDone, type(uint16).max);
+        assertEq(mandates.getMandate(id).cyclesDone, type(uint16).max);
         expectChargeRevert(id, CAP, LoplyMandates.ChargesExhausted.selector);
     }
 
@@ -175,5 +177,5 @@ contract ChargeRulesTest is Base {
         return keccak256(abi.encode(id, uint256(MANDATES_SLOT)));
     }
 
-    uint256 private constant MANDATES_SLOT = 9;
+    uint256 private constant MANDATES_SLOT = 10;
 }

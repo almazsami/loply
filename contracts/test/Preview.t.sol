@@ -44,13 +44,17 @@ contract PreviewTest is Base {
     function test_PreviewAfterStateChanges() public {
         uint256 id = create(1);
         charge(id, CAP);
-        (, LoplyMandates.Reason r) = _preview(id, CAP);
+        (, LoplyMandates.Reason r) = _preview(id, 1);
+        assertEq(uint8(r), uint8(LoplyMandates.Reason.PeriodLimitExceeded));
+        vm.warp(block.timestamp + PERIOD);
+        (, r) = _preview(id, 1);
         assertEq(uint8(r), uint8(LoplyMandates.Reason.ChargesExhausted));
+        vm.warp(block.timestamp - PERIOD);
 
         uint256 id2 = create(0);
         charge(id2, CAP);
-        (, r) = _preview(id2, CAP);
-        assertEq(uint8(r), uint8(LoplyMandates.Reason.TooEarly));
+        (, r) = _preview(id2, 1);
+        assertEq(uint8(r), uint8(LoplyMandates.Reason.PeriodLimitExceeded));
 
         vm.prank(payer);
         mandates.cancelByPayer(id2);
@@ -135,7 +139,7 @@ contract PreviewTest is Base {
         if (r == LoplyMandates.Reason.ChargesExhausted) return LoplyMandates.ChargesExhausted.selector;
         if (r == LoplyMandates.Reason.TokenNotAllowed) return LoplyMandates.TokenNotAllowed.selector;
         if (r == LoplyMandates.Reason.MandateExpired) return LoplyMandates.MandateExpired.selector;
-        if (r == LoplyMandates.Reason.TooEarly) return LoplyMandates.TooEarly.selector;
+        if (r == LoplyMandates.Reason.PeriodLimitExceeded) return LoplyMandates.PeriodLimitExceeded.selector;
         if (r == LoplyMandates.Reason.ZeroAmount) return LoplyMandates.ZeroAmount.selector;
         if (r == LoplyMandates.Reason.AmountAboveCap) return LoplyMandates.AmountAboveCap.selector;
         // Balance and allowance problems surface on-chain as TransferFailed.

@@ -33,22 +33,22 @@ contract BatchTest is Base {
         mandates.cancelByPayer(ids[3]); // cancelled
 
         vm.expectEmit(address(mandates));
-        emit LoplyMandates.Charged(ids[0], payer, address(usdt), treasury, CAP, 1, refs[0]);
+        emit LoplyMandates.Charged(ids[0], payer, address(usdt), treasury, CAP, 1, CAP, refs[0]);
         vm.expectEmit(address(mandates));
         emit LoplyMandates.ChargeFailed(ids[1], refs[1], LoplyMandates.Reason.AmountAboveCap);
         vm.expectEmit(address(mandates));
-        emit LoplyMandates.Charged(ids[2], payer, address(usdt), treasury, CAP, 1, refs[2]);
+        emit LoplyMandates.Charged(ids[2], payer, address(usdt), treasury, CAP, 1, CAP, refs[2]);
         vm.expectEmit(address(mandates));
         emit LoplyMandates.ChargeFailed(ids[3], refs[3], LoplyMandates.Reason.MandateCancelled);
         vm.expectEmit(address(mandates));
-        emit LoplyMandates.Charged(ids[4], payer, address(usdt), treasury, CAP, 1, refs[4]);
+        emit LoplyMandates.Charged(ids[4], payer, address(usdt), treasury, CAP, 1, CAP, refs[4]);
 
         vm.prank(keeper);
         uint256 ok = mandates.chargeBatch(ids, amounts, refs);
 
         assertEq(ok, 3);
         assertEq(usdt.balanceOf(treasury), 3 * CAP);
-        assertEq(mandates.getMandate(ids[1]).chargesDone, 0);
+        assertEq(mandates.getMandate(ids[1]).cyclesDone, 0);
     }
 
     function test_TransferFailureInBatchRollsBackOnlyThatMandate() public {
@@ -67,10 +67,11 @@ contract BatchTest is Base {
 
         // The failed mandate is untouched: not counted, not exhausted, can be retried at once.
         LoplyMandates.Mandate memory m = mandates.getMandate(ids[0]);
-        assertEq(m.chargesDone, 0);
-        assertEq(m.lastChargedAt, 0);
+        assertEq(m.cyclesDone, 0);
+        assertEq(m.windowStart, 0);
         assertEq(uint8(m.status), uint8(LoplyMandates.MandateStatus.Active));
-        assertEq(uint8(status(ids[1])), uint8(LoplyMandates.MandateStatus.Exhausted));
+        assertEq(mandates.getMandate(ids[1]).cyclesDone, 1);
+        assertEq(uint8(status(ids[1])), uint8(LoplyMandates.MandateStatus.Active));
 
         fund(poor, CAP);
         charge(ids[0], CAP);
@@ -81,7 +82,7 @@ contract BatchTest is Base {
         ids[0] = ids[1] = create(0);
         amounts[0] = amounts[1] = CAP;
         vm.expectEmit(address(mandates));
-        emit LoplyMandates.ChargeFailed(ids[1], refs[1], LoplyMandates.Reason.TooEarly);
+        emit LoplyMandates.ChargeFailed(ids[1], refs[1], LoplyMandates.Reason.PeriodLimitExceeded);
         vm.prank(keeper);
         assertEq(mandates.chargeBatch(ids, amounts, refs), 1);
         assertEq(usdt.balanceOf(treasury), CAP);
@@ -131,7 +132,7 @@ contract BatchTest is Base {
         (uint256[] memory ids, uint256[] memory amounts, bytes32[] memory refs) = _arrays(2);
         ids[0] = create(0);
         vm.prank(payer);
-        ids[1] = mandates.createMandate(address(burner), CAP, PERIOD, 0, uint40(block.timestamp + 30 days), 0);
+        ids[1] = mandates.createMandate(address(burner), CAP, CAP, PERIOD, 0, uint40(block.timestamp + 30 days), 0);
         amounts[0] = amounts[1] = CAP;
 
         vm.expectRevert(LoplyMandates.OutOfGas.selector);
@@ -140,7 +141,7 @@ contract BatchTest is Base {
 
         // nothing happened, including the valid first charge
         assertEq(usdt.balanceOf(treasury), 0);
-        assertEq(mandates.getMandate(ids[0]).chargesDone, 0);
+        assertEq(mandates.getMandate(ids[0]).cyclesDone, 0);
     }
 
     function test_LowGasOnRealTokenDoesNotProduceFalseFailure() public {
@@ -189,7 +190,7 @@ contract BatchTest is Base {
         (uint256[] memory ids, uint256[] memory amounts, bytes32[] memory refs) = _arrays(3);
         for (uint256 i; i < 3; ++i) {
             vm.prank(payer);
-            ids[i] = mandates.createMandate(address(token), CAP, PERIOD, 0, uint40(block.timestamp + 365 days), 0);
+            ids[i] = mandates.createMandate(address(token), CAP, CAP, PERIOD, 0, uint40(block.timestamp + 365 days), 0);
             amounts[i] = CAP;
         }
         // Sweep gas limits: every outcome must be "all three charged" or a whole revert,
@@ -217,7 +218,7 @@ contract BatchTest is Base {
         uint256[] memory amounts = new uint256[](1);
         bytes32[] memory refs = new bytes32[](1);
         vm.prank(payer);
-        ids[0] = mandates.createMandate(address(token), CAP, PERIOD, 0, uint40(block.timestamp + 365 days), 0);
+        ids[0] = mandates.createMandate(address(token), CAP, CAP, PERIOD, 0, uint40(block.timestamp + 365 days), 0);
         amounts[0] = CAP;
         bytes memory data = abi.encodeCall(LoplyMandates.chargeBatch, (ids, amounts, refs));
 

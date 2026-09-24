@@ -10,15 +10,16 @@ import {ReentrancyGuardTransient} from "@openzeppelin/contracts/utils/Reentrancy
 /// @title LoplyMandates
 /// @notice Stores payer mandates for recurring stablecoin charges and executes them.
 ///         Funds always go to `treasury`; the keeper can only charge within a mandate.
-/// @dev Spec: docs/specs/mandate-contract-spec.md (draft 2). Decisions: ADR 0001, ADR 0002.
+/// @dev Spec: docs/specs/mandate-contract-spec.md (draft 3). Decisions: ADR 0001, ADR 0002, ADR 0003.
 contract LoplyMandates is Ownable2Step, Pausable, ReentrancyGuardTransient {
     using SafeERC20 for IERC20;
 
+    /// @dev Exhaustion and expiry are conditions checked on charge, not statuses: the last cycle stays open
+    ///      for top-ups, and a mandate past its last cycle can still be cancelled by the payer.
     enum MandateStatus {
         None,
         Active,
-        Cancelled,
-        Exhausted
+        Cancelled
     }
 
     /// @dev Shared by previewCharge and ChargeFailed. Append only: backend decodes by index.
@@ -30,7 +31,7 @@ contract LoplyMandates is Ownable2Step, Pausable, ReentrancyGuardTransient {
         ChargesExhausted,
         TokenNotAllowed,
         MandateExpired,
-        TooEarly,
+        PeriodLimitExceeded,
         ZeroAmount,
         AmountAboveCap,
         InsufficientBalance,
@@ -38,20 +39,23 @@ contract LoplyMandates is Ownable2Step, Pausable, ReentrancyGuardTransient {
         TransferFailed
     }
 
-    /// @dev Packed into three slots; a charge writes only slot 2.
+    /// @dev Packed into three slots. Period rule: the total charged within one window of `period` seconds,
+    ///      opened by the first charge after the previous window elapsed, never exceeds `capPerPeriod`.
     struct Mandate {
         // slot 1: read on charge
         address payer;
-        uint96 maxAmountPerCharge;
-        // slot 2: read and written on charge
+        uint96 capPerPeriod; // max total charged within one period window
+        // slot 2: read on charge, written when a new window opens
         address token;
-        uint40 lastChargedAt;
+        uint40 windowStart; // start of the current period window, 0 = never charged
         uint32 period;
-        uint16 chargesDone;
+        uint16 cyclesDone; // number of period windows opened so far
         MandateStatus status;
-        // slot 3: read on charge
+        // slot 3: read and written on charge
+        uint96 chargedInWindow;
+        uint96 price; // plan price the cap is bounded by
         uint40 expiry;
-        uint16 maxCharges;
+        uint16 maxCycles; // 0 = unlimited
     }
 
     uint256 public constant MIN_PERIOD = 1 days;
@@ -61,6 +65,12 @@ contract LoplyMandates is Ownable2Step, Pausable, ReentrancyGuardTransient {
     ///      ~52k on BNB Chain and Polygon forks (cold treasury). With this reserve a transfer cannot run
     ///      out of gas inside the token, so a transfer failure is always the token's answer, never ours.
     uint256 public constant TRANSFER_GAS_RESERVE = 100_000;
+    uint256 public constant BPS = 10_000;
+    uint256 public constant MIN_CAP_MULTIPLIER_BPS = 10_000;
+    uint256 public constant MAX_CAP_MULTIPLIER_BPS = 50_000;
+
+    /// @notice Upper bound of a mandate cap, as a multiple of its price (20_000 = 2x). Admin-configurable.
+    uint256 public capMultiplierBps = 20_000;
 
     address public keeper;
     address public guardian;
@@ -76,9 +86,10 @@ contract LoplyMandates is Ownable2Step, Pausable, ReentrancyGuardTransient {
         uint256 indexed mandateId,
         address indexed payer,
         address indexed token,
-        uint256 maxAmountPerCharge,
+        uint256 price,
+        uint256 capPerPeriod,
         uint32 period,
-        uint16 maxCharges,
+        uint16 maxCycles,
         uint40 expiry,
         bytes32 checkoutRef
     );
@@ -88,7 +99,8 @@ contract LoplyMandates is Ownable2Step, Pausable, ReentrancyGuardTransient {
         address token,
         address treasury,
         uint256 amount,
-        uint16 chargesDone,
+        uint16 cycle,
+        uint256 chargedInWindow,
         bytes32 indexed chargeRef
     );
     event ChargeFailed(uint256 indexed mandateId, bytes32 indexed chargeRef, Reason reason);
@@ -100,6 +112,7 @@ contract LoplyMandates is Ownable2Step, Pausable, ReentrancyGuardTransient {
     event TreasuryProposalCancelled(address indexed cancelledTreasury);
     event TreasuryChanged(address indexed previousTreasury, address indexed newTreasury);
     event TokenAllowedSet(address indexed token, bool allowed);
+    event CapMultiplierSet(uint256 oldBps, uint256 newBps);
 
     error NotKeeper();
     error NotPayer();
@@ -108,6 +121,8 @@ contract LoplyMandates is Ownable2Step, Pausable, ReentrancyGuardTransient {
     error InvalidTreasury();
     error TokenNotAllowed();
     error InvalidCap();
+    error InvalidPrice();
+    error InvalidMultiplier();
     error PeriodTooShort();
     error InvalidExpiry();
     error MandateNotFound();
@@ -115,7 +130,7 @@ contract LoplyMandates is Ownable2Step, Pausable, ReentrancyGuardTransient {
     error MandateIsCancelled();
     error ChargesExhausted();
     error MandateExpired();
-    error TooEarly();
+    error PeriodLimitExceeded();
     error ZeroAmount();
     error AmountAboveCap();
     error TransferFailed();
@@ -151,32 +166,37 @@ contract LoplyMandates is Ownable2Step, Pausable, ReentrancyGuardTransient {
     /// @param checkoutRef Opaque backend order reference; emitted only, not stored.
     function createMandate(
         address token,
-        uint256 maxAmountPerCharge,
+        uint256 price,
+        uint256 capPerPeriod,
         uint32 period,
-        uint16 maxCharges,
+        uint16 maxCycles,
         uint40 expiry,
         bytes32 checkoutRef
     ) external whenNotPaused nonReentrant returns (uint256 mandateId) {
         if (!tokenAllowed[token]) revert TokenNotAllowed();
-        _checkCap(maxAmountPerCharge);
+        if (price == 0 || price > type(uint96).max) revert InvalidPrice();
+        if (capPerPeriod < price || capPerPeriod > _maxCap(price)) revert InvalidCap();
         if (period < MIN_PERIOD) revert PeriodTooShort();
         if (expiry <= block.timestamp) revert InvalidExpiry();
 
         mandateId = ++mandateCount;
         _mandates[mandateId] = Mandate({
             payer: msg.sender,
-            // forge-lint: disable-next-line(unsafe-typecast) bounded by _checkCap
-            maxAmountPerCharge: uint96(maxAmountPerCharge),
+            // forge-lint: disable-next-line(unsafe-typecast) bounded by _maxCap
+            capPerPeriod: uint96(capPerPeriod),
             token: token,
-            lastChargedAt: 0,
+            windowStart: 0,
             period: period,
-            chargesDone: 0,
+            cyclesDone: 0,
             status: MandateStatus.Active,
+            chargedInWindow: 0,
+            // forge-lint: disable-next-line(unsafe-typecast) checked above
+            price: uint96(price),
             expiry: expiry,
-            maxCharges: maxCharges
+            maxCycles: maxCycles
         });
 
-        emit MandateCreated(mandateId, msg.sender, token, maxAmountPerCharge, period, maxCharges, expiry, checkoutRef);
+        emit MandateCreated(mandateId, msg.sender, token, price, capPerPeriod, period, maxCycles, expiry, checkoutRef);
     }
 
     /// @notice Terminally cancels a mandate. Works while paused.
@@ -186,13 +206,14 @@ contract LoplyMandates is Ownable2Step, Pausable, ReentrancyGuardTransient {
         emit MandateCancelled(mandateId);
     }
 
-    /// @notice Changes the per-charge cap. Works while paused.
+    /// @notice Changes the per-period cap within (0, price x multiplier]. Lowering below the price is
+    ///         allowed (the backend then stops charging, ADR 0002). Works while paused.
     function updateCap(uint256 mandateId, uint256 newCap) external nonReentrant {
         Mandate storage m = _activeMandateOfSender(mandateId);
-        _checkCap(newCap);
-        uint256 oldCap = m.maxAmountPerCharge;
-        // forge-lint: disable-next-line(unsafe-typecast) bounded by _checkCap
-        m.maxAmountPerCharge = uint96(newCap);
+        if (newCap == 0 || newCap > _maxCap(m.price)) revert InvalidCap();
+        uint256 oldCap = m.capPerPeriod;
+        // forge-lint: disable-next-line(unsafe-typecast) bounded by _maxCap
+        m.capPerPeriod = uint96(newCap);
         emit CapUpdated(mandateId, oldCap, newCap);
     }
 
@@ -313,6 +334,13 @@ contract LoplyMandates is Ownable2Step, Pausable, ReentrancyGuardTransient {
         emit TokenAllowedSet(token, allowed);
     }
 
+    /// @notice Applies to caps set from now on; existing caps are not touched.
+    function setCapMultiplier(uint256 newBps) external onlyOwner {
+        if (newBps < MIN_CAP_MULTIPLIER_BPS || newBps > MAX_CAP_MULTIPLIER_BPS) revert InvalidMultiplier();
+        emit CapMultiplierSet(capMultiplierBps, newBps);
+        capMultiplierBps = newBps;
+    }
+
     /// @notice Guardian can only pause; unpausing is owner-only.
     function pause() external {
         if (msg.sender != guardian && msg.sender != owner()) revert NotGuardianOrOwner();
@@ -340,21 +368,30 @@ contract LoplyMandates is Ownable2Step, Pausable, ReentrancyGuardTransient {
         if (reason != Reason.None) return reason;
 
         // Effects before the external call (checks-effects-interactions).
-        uint40 prevLastChargedAt = m.lastChargedAt;
-        uint16 chargesDone = m.chargesDone + 1;
-        // forge-lint: disable-next-line(unsafe-typecast) uint40 seconds last until year 36812
-        m.lastChargedAt = uint40(block.timestamp);
-        m.chargesDone = chargesDone;
-        if (chargesDone == m.maxCharges) m.status = MandateStatus.Exhausted;
+        uint40 prevWindowStart = m.windowStart;
+        uint16 prevCycles = m.cyclesDone;
+        uint96 prevCharged = m.chargedInWindow;
+        uint96 windowTotal;
+        if (_opensNewWindow(m)) {
+            // forge-lint: disable-next-line(unsafe-typecast) uint40 seconds last until year 36812
+            m.windowStart = uint40(block.timestamp);
+            m.cyclesDone = prevCycles + 1;
+            // forge-lint: disable-next-line(unsafe-typecast) amount <= capPerPeriod (uint96), checked in _validate
+            windowTotal = uint96(amount);
+        } else {
+            // forge-lint: disable-next-line(unsafe-typecast) prevCharged + amount <= capPerPeriod, checked in _validate
+            windowTotal = prevCharged + uint96(amount);
+        }
+        m.chargedInWindow = windowTotal;
 
         if (!_pull(m.token, m.payer, amount)) {
-            m.lastChargedAt = prevLastChargedAt;
-            m.chargesDone = chargesDone - 1;
-            m.status = MandateStatus.Active;
+            m.windowStart = prevWindowStart;
+            m.cyclesDone = prevCycles;
+            m.chargedInWindow = prevCharged;
             return Reason.TransferFailed;
         }
 
-        emit Charged(mandateId, m.payer, m.token, treasury, amount, chargesDone, chargeRef);
+        emit Charged(mandateId, m.payer, m.token, treasury, amount, m.cyclesDone, windowTotal, chargeRef);
         return Reason.None;
     }
 
@@ -370,21 +407,40 @@ contract LoplyMandates is Ownable2Step, Pausable, ReentrancyGuardTransient {
         if (!ok && gasleft() <= gasBefore / 63) revert OutOfGas();
     }
 
-    /// @dev Order matters: it defines which error the backend sees. Mirrors spec §4, checks 1–8.
+    /// @dev Order matters: it defines which error the backend sees. Mirrors spec §4.
     function _validate(Mandate storage m, uint256 amount) private view returns (Reason) {
         MandateStatus status = m.status;
         if (status == MandateStatus.None) return Reason.MandateNotFound;
         if (status == MandateStatus.Cancelled) return Reason.MandateCancelled;
-        if (status == MandateStatus.Exhausted) return Reason.ChargesExhausted;
-        // Unlimited mandate hit the counter ceiling (~179 years of daily charges): stop, don't overflow.
-        if (m.chargesDone == type(uint16).max) return Reason.ChargesExhausted;
         if (!tokenAllowed[m.token]) return Reason.TokenNotAllowed;
         if (block.timestamp >= m.expiry) return Reason.MandateExpired;
-        uint256 last = m.lastChargedAt;
-        if (last != 0 && block.timestamp < last + m.period) return Reason.TooEarly;
         if (amount == 0) return Reason.ZeroAmount;
-        if (amount > m.maxAmountPerCharge) return Reason.AmountAboveCap;
+        uint256 cap = m.capPerPeriod;
+        if (_opensNewWindow(m)) {
+            uint256 cycles = m.cyclesDone;
+            uint256 maxCycles = m.maxCycles;
+            if (maxCycles != 0 && cycles >= maxCycles) return Reason.ChargesExhausted;
+            // Unlimited mandate hit the counter ceiling (~179 years of daily cycles): stop, don't overflow.
+            if (cycles == type(uint16).max) return Reason.ChargesExhausted;
+            if (amount > cap) return Reason.AmountAboveCap;
+        } else {
+            if (amount > cap) return Reason.AmountAboveCap;
+            uint256 charged = m.chargedInWindow;
+            // The payer may have lowered the cap below what this window already took.
+            if (charged >= cap || amount > cap - charged) return Reason.PeriodLimitExceeded;
+        }
         return Reason.None;
+    }
+
+    function _opensNewWindow(Mandate storage m) private view returns (bool) {
+        uint256 start = m.windowStart;
+        return start == 0 || block.timestamp >= start + m.period;
+    }
+
+    /// @dev price x multiplier, clipped to what a uint96 cap can hold.
+    function _maxCap(uint256 price) private view returns (uint256 maxCap) {
+        maxCap = price * capMultiplierBps / BPS;
+        if (maxCap > type(uint96).max) maxCap = type(uint96).max;
     }
 
     function _activeMandateOfSender(uint256 mandateId) private view returns (Mandate storage m) {
@@ -392,10 +448,6 @@ contract LoplyMandates is Ownable2Step, Pausable, ReentrancyGuardTransient {
         if (m.status == MandateStatus.None) revert MandateNotFound();
         if (m.payer != msg.sender) revert NotPayer();
         if (m.status != MandateStatus.Active) revert MandateNotActive();
-    }
-
-    function _checkCap(uint256 cap) private pure {
-        if (cap == 0 || cap > type(uint96).max) revert InvalidCap();
     }
 
     function _checkTreasury(address treasury_) private view {
@@ -409,7 +461,7 @@ contract LoplyMandates is Ownable2Step, Pausable, ReentrancyGuardTransient {
         if (reason == Reason.ChargesExhausted) revert ChargesExhausted();
         if (reason == Reason.TokenNotAllowed) revert TokenNotAllowed();
         if (reason == Reason.MandateExpired) revert MandateExpired();
-        if (reason == Reason.TooEarly) revert TooEarly();
+        if (reason == Reason.PeriodLimitExceeded) revert PeriodLimitExceeded();
         if (reason == Reason.ZeroAmount) revert ZeroAmount();
         if (reason == Reason.AmountAboveCap) revert AmountAboveCap();
         revert TransferFailed();

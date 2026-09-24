@@ -42,7 +42,9 @@ abstract contract RealUsdtFork is Test {
 
     function _create() internal returns (uint256 id) {
         vm.prank(payer);
-        id = mandates.createMandate(address(usdt), 5 * unit, 25 days, 0, uint40(block.timestamp + 365 days), 0);
+        id = mandates.createMandate(
+            address(usdt), 5 * unit, 5 * unit, 25 days, 0, uint40(block.timestamp + 365 days), 0
+        );
     }
 
     function test_Fork_Decimals() public view {
@@ -78,7 +80,9 @@ abstract contract RealUsdtFork is Test {
         deal(address(usdt), poor, 1);
         _approve(poor, type(uint256).max);
         vm.prank(poor);
-        uint256 id = mandates.createMandate(address(usdt), 5 * unit, 25 days, 0, uint40(block.timestamp + 365 days), 0);
+        uint256 id = mandates.createMandate(
+            address(usdt), 5 * unit, 5 * unit, 25 days, 0, uint40(block.timestamp + 365 days), 0
+        );
         (bool ok, LoplyMandates.Reason r) = mandates.previewCharge(id, 5 * unit);
         assertFalse(ok);
         assertEq(uint8(r), uint8(LoplyMandates.Reason.InsufficientBalance));
@@ -97,7 +101,9 @@ abstract contract RealUsdtFork is Test {
             deal(address(usdt), p, 100 * unit);
             _approve(p, type(uint256).max);
             vm.prank(p);
-            ids[i] = mandates.createMandate(address(usdt), 5 * unit, 25 days, 0, uint40(block.timestamp + 365 days), 0);
+            ids[i] = mandates.createMandate(
+                address(usdt), 5 * unit, 5 * unit, 25 days, 0, uint40(block.timestamp + 365 days), 0
+            );
             amounts[i] = 5 * unit;
         }
         uint256 successes;

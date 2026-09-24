@@ -44,7 +44,7 @@ abstract contract Base is Test {
     function createFor(address who, uint256 cap, uint16 maxCharges) internal returns (uint256 id) {
         vm.prank(who);
         id = mandates.createMandate(
-            address(usdt), cap, PERIOD, maxCharges, uint40(block.timestamp + 365 days), CHECKOUT
+            address(usdt), cap, cap, PERIOD, maxCharges, uint40(block.timestamp + 365 days), CHECKOUT
         );
     }
 

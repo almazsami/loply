@@ -60,8 +60,8 @@ CREATE_GAS=""
 for i in "${!PAYERS[@]}"; do
   p=${PAYERS[$i]}
   g1=$(send "$p" "$TOKEN" "approve(address,uint256)" "$MANDATES" "$(cast max-uint)")
-  g2=$(send "$p" "$MANDATES" "createMandate(address,uint256,uint32,uint16,uint40,bytes32)" \
-    "$TOKEN" "$CAP" $PERIOD 0 $EXPIRY "$(cast keccak "checkout-$i")")
+  g2=$(send "$p" "$MANDATES" "createMandate(address,uint256,uint256,uint32,uint16,uint40,bytes32)" \
+    "$TOKEN" "$CAP" "$CAP" $PERIOD 0 $EXPIRY "$(cast keccak "checkout-$i")")
   [ -z "$APPROVE_GAS" ] && APPROVE_GAS=$g1 && CREATE_GAS=$g2
 done
 # mandate ids are 1..NPAYERS
@@ -72,7 +72,7 @@ ids_json() { # from, count -> "[a,b,...]"
 amounts_json() { yes "$CAP" | head -n "$1" | paste -sd, - | sed 's/^/[/; s/$/]/'; }
 refs_json() { for i in $(seq 1 "$1"); do cast keccak "ref-$2-$i"; done | paste -sd, - | sed 's/^/[/; s/$/]/'; }
 
-CHARGED_TOPIC=$(cast keccak "Charged(uint256,address,address,address,uint256,uint16,bytes32)")
+CHARGED_TOPIC=$(cast keccak "Charged(uint256,address,address,address,uint256,uint16,uint256,bytes32)")
 # Runs a keeper tx and verifies that exactly `expected` Charged events were emitted; prints gasUsed.
 keeper_tx() { # expected, sig, args...
   local expected=$1; shift
