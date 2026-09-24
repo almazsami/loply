@@ -159,3 +159,72 @@ contract HookedPayer is ITransferHook {
         return ret;
     }
 }
+
+/// @dev Keeps balances in a separate ledger contract, so transferFrom makes a nested external call —
+///      like proxied tokens (Polygon USDT0) whose logic runs one call frame deeper.
+contract NestedLedger {
+    mapping(address => uint256) public balanceOf;
+    address public immutable token;
+
+    constructor() {
+        token = msg.sender;
+    }
+
+    function mint(address to, uint256 amount) external {
+        balanceOf[to] += amount;
+    }
+
+    function move(address from, address to, uint256 amount) external {
+        require(msg.sender == token, "only token");
+        require(balanceOf[from] >= amount, "balance");
+        balanceOf[from] -= amount;
+        balanceOf[to] += amount;
+    }
+}
+
+contract NestedToken {
+    NestedLedger public immutable ledger = new NestedLedger();
+    mapping(address => mapping(address => uint256)) public allowance;
+
+    function balanceOf(address who) external view returns (uint256) {
+        return ledger.balanceOf(who);
+    }
+
+    function mint(address to, uint256 amount) external {
+        ledger.mint(to, amount);
+    }
+
+    function approve(address spender, uint256 amount) external returns (bool) {
+        allowance[msg.sender][spender] = amount;
+        return true;
+    }
+
+    function transferFrom(address from, address to, uint256 amount) external returns (bool) {
+        require(allowance[from][msg.sender] >= amount, "allowance");
+        allowance[from][msg.sender] -= amount;
+        ledger.move(from, to, amount);
+        return true;
+    }
+}
+
+/// @dev Proxy that keeps 5000 gas for itself when delegating (post-call bookkeeping), then bubbles
+///      the result. An out-of-gas inside the implementation therefore returns plenty of gas to the
+///      caller — the pattern that defeated a pure "1/64 gas left" out-of-gas check on Polygon USDT0.
+contract ReservingProxy {
+    address public immutable implementation;
+
+    constructor(address implementation_) {
+        implementation = implementation_;
+    }
+
+    fallback() external {
+        address impl = implementation;
+        assembly {
+            calldatacopy(0, 0, calldatasize())
+            let ok := delegatecall(sub(gas(), 5000), impl, 0, calldatasize(), 0, 0)
+            returndatacopy(0, 0, returndatasize())
+            if iszero(ok) { revert(0, returndatasize()) }
+            return(0, returndatasize())
+        }
+    }
+}

@@ -57,6 +57,10 @@ contract LoplyMandates is Ownable2Step, Pausable, ReentrancyGuardTransient {
     uint256 public constant MIN_PERIOD = 1 days;
     uint256 public constant MAX_BATCH = 50;
     uint256 public constant TREASURY_DELAY = 48 hours;
+    /// @dev Gas that must be available before each token transfer. USDT transferFrom measured at up to
+    ///      ~52k on BNB Chain and Polygon forks (cold treasury). With this reserve a transfer cannot run
+    ///      out of gas inside the token, so a transfer failure is always the token's answer, never ours.
+    uint256 public constant TRANSFER_GAS_RESERVE = 100_000;
 
     address public keeper;
     address public guardian;
@@ -352,9 +356,12 @@ contract LoplyMandates is Ownable2Step, Pausable, ReentrancyGuardTransient {
     /// @dev Moves `amount` from `payer` to the treasury. Returns false on a token-level failure,
     ///      reverts with OutOfGas if the failure was caused by the transaction running out of gas.
     function _pull(address token, address payer, uint256 amount) private returns (bool ok) {
+        // A proxied token (Polygon USDT0) can run out of gas one frame deeper and still hand back more
+        // than 1/64 of the gas, so the post-call check alone cannot tell "no gas" from "no money".
         uint256 gasBefore = gasleft();
+        if (gasBefore < TRANSFER_GAS_RESERVE) revert OutOfGas();
         ok = IERC20(token).trySafeTransferFrom(payer, treasury, amount);
-        // The token call gets at most 63/64 of the gas; if ~1/64 is all that is left, it ran out of gas.
+        // Second line of defence for tokens heavier than the reserve.
         if (!ok && gasleft() <= gasBefore / 63) revert OutOfGas();
     }
 
