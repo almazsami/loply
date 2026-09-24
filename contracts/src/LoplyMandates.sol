@@ -277,6 +277,8 @@ contract LoplyMandates is Ownable2Step, Pausable, ReentrancyGuardTransient {
     /// @notice Starts a treasury change that can be executed after TREASURY_DELAY.
     function proposeTreasury(address newTreasury) external onlyOwner {
         _checkTreasury(newTreasury);
+        address replaced = pendingTreasury;
+        if (replaced != address(0)) emit TreasuryProposalCancelled(replaced);
         uint256 eta = block.timestamp + TREASURY_DELAY;
         pendingTreasury = newTreasury;
         pendingTreasuryEta = eta;
@@ -293,7 +295,10 @@ contract LoplyMandates is Ownable2Step, Pausable, ReentrancyGuardTransient {
         delete pendingTreasuryEta;
     }
 
-    function cancelTreasuryProposal() external onlyOwner {
+    /// @notice Guardian can veto too: if the admin key is stolen, the 48h window is only useful
+    ///         if someone other than the admin can stop the redirect.
+    function cancelTreasuryProposal() external {
+        if (msg.sender != guardian && msg.sender != owner()) revert NotGuardianOrOwner();
         address cancelled = pendingTreasury;
         if (cancelled == address(0)) revert NoPendingTreasury();
         delete pendingTreasury;

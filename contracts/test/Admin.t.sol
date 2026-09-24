@@ -213,6 +213,44 @@ contract AdminTest is Base {
         mandates.executeTreasury();
     }
 
+    function test_ReproposeEmitsCancellationOfPrevious() public {
+        vm.prank(admin);
+        mandates.proposeTreasury(stranger);
+        address other = makeAddr("other");
+        vm.expectEmit(address(mandates));
+        emit LoplyMandates.TreasuryProposalCancelled(stranger);
+        vm.expectEmit(address(mandates));
+        emit LoplyMandates.TreasuryProposed(other, block.timestamp + 48 hours);
+        vm.prank(admin);
+        mandates.proposeTreasury(other);
+        assertEq(mandates.pendingTreasury(), other);
+    }
+
+    function test_GuardianCanVetoTreasuryChange() public {
+        vm.prank(admin);
+        mandates.proposeTreasury(stranger);
+        vm.expectEmit(address(mandates));
+        emit LoplyMandates.TreasuryProposalCancelled(stranger);
+        vm.prank(guardian);
+        mandates.cancelTreasuryProposal();
+        vm.warp(block.timestamp + 48 hours);
+        vm.expectRevert(LoplyMandates.NoPendingTreasury.selector);
+        vm.prank(admin);
+        mandates.executeTreasury();
+        assertEq(mandates.treasury(), treasury);
+    }
+
+    function test_StrangerAndKeeperCannotCancelTreasuryProposal() public {
+        vm.prank(admin);
+        mandates.proposeTreasury(stranger);
+        vm.expectRevert(LoplyMandates.NotGuardianOrOwner.selector);
+        vm.prank(stranger);
+        mandates.cancelTreasuryProposal();
+        vm.expectRevert(LoplyMandates.NotGuardianOrOwner.selector);
+        vm.prank(keeper);
+        mandates.cancelTreasuryProposal();
+    }
+
     function test_TreasuryCannotBeZeroOrSelf() public {
         vm.startPrank(admin);
         vm.expectRevert(LoplyMandates.ZeroAddress.selector);
