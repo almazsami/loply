@@ -71,8 +71,8 @@ JSON, а не по исходному телу, из-за чего подпис�
   "period": "monthly",
   "period_custom_seconds": null,
   "max_charges": 12,
-  "networks": ["bsc", "polygon"],
-  "tokens": ["USDT"],
+  "networks": ["bsc", "polygon", "solana"],
+  "tokens": ["USDT", "USDC"],
   "fee_bearer": "customer",
   "metadata": { "tariff_id": "premium" }
 }
@@ -89,13 +89,20 @@ JSON, а не по исходному телу, из-за чего подпис�
 {
   "plan_id": "pl_...",
   "pricing": [
-    { "network": "bsc",     "token": "USDT", "customer_pays": "4.09", "merchant_receives": "4.00",
-      "breakdown": { "price": "4.00", "network_fee": "0.05", "commission": "0.04" } },
-    { "network": "polygon", "token": "USDT", "customer_pays": "4.07", "merchant_receives": "4.00",
-      "breakdown": { "price": "4.00", "network_fee": "0.03", "commission": "0.04" } }
+    { "network": "bsc",     "token": "USDT", "customer_pays": "4.12", "merchant_receives": "4.00",
+      "breakdown": { "price": "4.00", "commission": "0.02", "transaction_fee": "0.10" } },
+    { "network": "polygon", "token": "USDC", "customer_pays": "4.12", "merchant_receives": "4.00",
+      "breakdown": { "price": "4.00", "commission": "0.02", "transaction_fee": "0.10" } },
+    { "network": "solana",  "token": "USDT", "customer_pays": "4.12", "merchant_receives": "4.00",
+      "breakdown": { "price": "4.00", "commission": "0.02", "transaction_fee": "0.10" } }
   ]
 }
 ```
+
+Тариф — ADR 0004: `commission` = 0,5% цены, `transaction_fee` = $0.10 за списание.
+`transaction_fee` — фиксированная комиссия за транзакцию: покрывает газ, AML-проверки,
+выплаты и инфраструктуру. Это **не** комиссия сети, и так её нигде не называем.
+USDC на BNB Chain не поддерживается (ADR 0004).
 
 Мерчант всегда видит, сколько заплатит клиент и сколько получит он. Это то,
 чего не хватает в чужих API: приходится считать самому.
@@ -153,7 +160,7 @@ JSON, а не по исходному телу, из-за чего подпис�
   "onchain": {
     "balance_sufficient": true,
     "allowance_remaining": "36.81",
-    "cap_per_charge": "4.20"
+    "cap_per_period": "8.00"
   }
 }
 ```
@@ -175,10 +182,10 @@ JSON, а не по исходному телу, из-за чего подпис�
   "charge_id": "ch_...",
   "mandate_id": "md_...",
   "status": "completed",
-  "amount_charged": "4.09",
+  "amount_charged": "4.12",
   "merchant_amount": "4.00",
-  "commission": "0.04",
-  "network_fee": "0.05",
+  "commission": "0.02",
+  "transaction_fee": "0.10",
   "network": "bsc",
   "tx_hash": "0x...",
   "payer_address": "0x...",
@@ -236,7 +243,7 @@ JSON, а не по исходному телу, из-за чего подпис�
   "error": {
     "code": "insufficient_allowance",
     "message": "Клиент не дал достаточного разрешения",
-    "details": { "required": "4.09", "available": "2.00" }
+    "details": { "required": "4.12", "available": "2.00" }
   }
 }
 ```

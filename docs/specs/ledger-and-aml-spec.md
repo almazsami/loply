@@ -28,8 +28,9 @@
 | `merchant:{id}:pending_aml` | обязательство | зачислено, но на проверке |
 | `merchant:{id}:hold` | обязательство | заморожено по решению |
 | `revenue:commission` | доход | наша комиссия |
-| `revenue:network_fee` | доход | собранный фикс на газ |
+| `revenue:transaction_fee` | доход | фиксированная комиссия за транзакцию (газ, AML, выплаты, инфраструктура — ADR 0004) |
 | `expense:gas:{network}` | расход | фактически потраченный газ |
+| `expense:aml` | расход | оплаченные AML-проверки (пакет MistTrack, ADR 0004) |
 
 Активы растут по дебету, обязательства и доходы — по кредиту.
 
@@ -37,13 +38,13 @@
 
 ## 3. Проводки по событиям
 
-**Списание подтверждено (4.09 USDT с клиента, цена 4.00, фикс 0.05, комиссия 0.04):**
+**Списание подтверждено (4.12 USDT с клиента, цена 4.00, комиссия 0.02, `transaction_fee` 0.10):**
 
 ```
-Дт chain:bsc:incoming          4.09
+Дт chain:bsc:incoming          4.12
   Кт merchant:X:pending_aml      4.00
-  Кт revenue:commission          0.04
-  Кт revenue:network_fee         0.05
+  Кт revenue:commission          0.02
+  Кт revenue:transaction_fee     0.10
 ```
 
 **AML пройден:**
@@ -59,8 +60,8 @@
 Дт merchant:X:pending_aml      4.00
   Кт merchant:X:hold             4.00
 
-Дт chain:bsc:quarantine        4.09
-  Кт chain:bsc:incoming          4.09
+Дт chain:bsc:quarantine        4.12
+  Кт chain:bsc:incoming          4.12
 ```
 
 **Перевод на выплатной адрес (казначей, батч):**
@@ -84,7 +85,7 @@
   Кт chain:bsc:gas_wallet       0.043
 ```
 
-Сопоставление `revenue:network_fee` с `expense:gas` даёт ответ на главный
+Сопоставление `revenue:transaction_fee` с `expense:gas` + `expense:aml` + инфраструктурой даёт ответ на главный
 вопрос экономики: покрывает ли фикс реальные расходы. Это должно быть на
 дашборде с первого дня.
 
