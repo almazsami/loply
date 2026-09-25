@@ -1,0 +1,40 @@
+# Local PostgreSQL for development and for integration tests. Adapted from di-sukharev/vibe.
+# Both bind to 127.0.0.1 only; the credentials are local-only and deliberately fake.
+name: loply
+
+services:
+  postgres:
+    image: postgres:18-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: loply
+      POSTGRES_USER: loply
+      POSTGRES_PASSWORD: loply-local-only
+    ports:
+      - "127.0.0.1:${POSTGRES_PORT:-54329}:5432"
+    volumes:
+      - postgres_18_data:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U loply -d loply"]
+      interval: 2s
+      timeout: 5s
+      retries: 30
+
+  postgres_test:
+    image: postgres:18-alpine
+    environment:
+      POSTGRES_DB: loply_test
+      POSTGRES_USER: loply
+      POSTGRES_PASSWORD: loply-local-only
+    ports:
+      - "127.0.0.1:${POSTGRES_TEST_PORT:-54330}:5432"
+    tmpfs:
+      - /var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U loply -d loply_test"]
+      interval: 2s
+      timeout: 5s
+      retries: 30
+
+volumes:
+  postgres_18_data:

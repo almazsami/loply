@@ -25,3 +25,6 @@ coverage/
 # DB dumps
 *.sql.gz
 *.dump
+
+# Prisma client is generated
+backend/src/generated/

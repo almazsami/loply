@@ -1,0 +1,32 @@
+import { expect, test } from 'bun:test'
+
+import { createApp } from './app'
+
+const upDb = { $queryRaw: (async () => [{ '?column?': 1 }]) as never }
+const downDb = {
+  $queryRaw: (async () => {
+    throw new Error('connection refused')
+  }) as never,
+}
+
+test('GET /health answers ok without touching the database', async () => {
+  const res = await createApp({ prisma: downDb }).request('/health')
+  expect(res.status).toBe(200)
+  expect(await res.json()).toEqual({ status: 'ok' })
+})
+
+test('GET /health/ready reports 503 when the database is down', async () => {
+  const res = await createApp({ prisma: downDb }).request('/health/ready')
+  expect(res.status).toBe(503)
+})
+
+test('GET /health/ready reports ok when the database answers', async () => {
+  const res = await createApp({ prisma: upDb }).request('/health/ready')
+  expect(res.status).toBe(200)
+})
+
+test('unknown route is a JSON 404', async () => {
+  const res = await createApp({ prisma: upDb }).request('/nope')
+  expect(res.status).toBe(404)
+  expect((await res.json()).error.code).toBe('NOT_FOUND')
+})

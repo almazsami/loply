@@ -1,0 +1,30 @@
+{
+  "name": "@loply/backend",
+  "private": true,
+  "version": "0.0.0",
+  "type": "module",
+  "scripts": {
+    "dev": "bun scripts/dev.mjs",
+    "start": "bun run prisma:generate && bun src/index.ts",
+    "typecheck": "bun run prisma:generate && tsc --noEmit",
+    "test": "bun run test:unit && bun run test:integration",
+    "test:unit": "bun scripts/test-unit.mjs",
+    "test:integration": "bun scripts/test-integration.mjs",
+    "prisma:generate": "prisma generate",
+    "prisma:migrate": "prisma migrate dev",
+    "prisma:deploy": "prisma migrate deploy"
+  },
+  "dependencies": {
+    "@prisma/adapter-pg": "7.9.0",
+    "@prisma/client": "7.9.0",
+    "hono": "^4.12.34",
+    "pg": "^8.20.0",
+    "prisma": "7.9.0",
+    "zod": "^4.5.4"
+  },
+  "devDependencies": {
+    "@types/bun": "^1.4.0",
+    "@types/pg": "^8.20.3",
+    "typescript": "~6.0.3"
+  }
+}
