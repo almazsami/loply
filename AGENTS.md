@@ -80,12 +80,21 @@
 **Этап 2. Тариф на реальных цифрах.** — *готов (25.09.2026): ADR 0004*
 Калькулятор дохода — в ADR 0004 (таблица для $2, $4, $10, $50); в кабинет — на этапе 7.
 
-**Этап 2a. Каркас бэкенда и контракт в тестнете.** — *следующий*
+**Этап 2a. Каркас бэкенда и контракт в тестнете.** — *готов для BSC testnet (28.09.2026); Amoy — ждёт тестовых POL*
 Шаблон `di-sukharev/vibe` (Bun + Hono + Prisma + PostgreSQL, `docs/tooling.md`), локальная
 база, конфиг сетей и токенов (ADR 0004), интерфейс адаптера сети (`chain-adapter-spec.md`)
 и EVM-адаптер на чтение. Деплой `LoplyMandates` в BSC testnet и Polygon Amoy
 (бесплатно, газ с кранов). Результат: бэкенд запускается одной командой, видит мандат,
 созданный в тестнете, и отвечает `previewCharge` через API.
+Сделано: ветка `stage-2a-backend-testnet`. Ядро шаблона `vibe` (без auth, почты, файлов, очередей),
+Postgres в Docker, `bun run dev` — одна команда. Конфиг сетей (`backend/src/chains/networks.ts`),
+EVM-адаптер на чтение (`getMandate`, `previewCharges`), внутренний эндпоинт
+`GET /internal/chain/mandates/{ref}?amount=` (только на 127.0.0.1). Деплой в BSC testnet:
+`LoplyMandates` `0x671c297D970e37d12214bF7723b7892c544732d0`, TestUSD
+`0xFdB1590f1E35D1243f1d62E63b6997bfcB471021`, мандат №1 (`contracts/deployments/bsc-testnet.json`).
+Скрипты `contracts/script/testnet.sh`, двойная защита от мейннета. Тесты: 56 модульных, 29 на anvil,
+1 с базой, 114 forge; защиты проверены намеренными поломками.
+Осталось: деплой в Amoy (краны требуют 0,001 ETH в мейннете на адресе владельца).
 
 **Этап 3. Сервис подтверждений.**
 Чтение событий, реорги, идемпотентность. По `docs/specs/confirmation-service-spec.md`.
