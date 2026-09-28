@@ -1,0 +1,93 @@
+import { describe, expect, test } from 'bun:test'
+
+import { loadNetworks, NetworkConfigError, validateNetwork, type EvmNetwork } from './networks'
+
+describe('loadNetworks', () => {
+  test('defaults to both testnets in testnet mode', () => {
+    const nets = loadNetworks({})
+    expect(nets.map((n) => [n.id, n.chainId])).toEqual([
+      ['polygon-amoy', 80002],
+      ['bsc-testnet', 97],
+    ])
+    expect(nets.every((n) => n.testnet)).toBe(true)
+  })
+
+  test('mainnet tokens carry the decimals from ADR 0004', () => {
+    const [bsc, polygon] = loadNetworks({ LOPLY_NETWORK_MODE: 'mainnet', LOPLY_NETWORKS: 'bsc,polygon' })
+    expect(bsc!.tokens.USDT!.decimals).toBe(18)
+    expect(bsc!.tokens.USDC).toBeUndefined()
+    expect(polygon!.tokens.USDT!.decimals).toBe(6)
+    expect(polygon!.tokens.USDC!.address).toBe('0x3c499c542cEF5E3811e1192ce70d8cC03d5c3359')
+  })
+
+  test('rejects an unknown network', () => {
+    expect(() => loadNetworks({ LOPLY_NETWORKS: 'ethereum' })).toThrow(NetworkConfigError)
+  })
+
+  test('refuses a mainnet network in testnet mode', () => {
+    expect(() => loadNetworks({ LOPLY_NETWORKS: 'polygon-amoy,bsc' })).toThrow('LOPLY_NETWORK_MODE=testnet')
+  })
+
+  test('refuses a testnet network in mainnet mode', () => {
+    expect(() => loadNetworks({ LOPLY_NETWORK_MODE: 'mainnet', LOPLY_NETWORKS: 'polygon-amoy' })).toThrow(
+      'LOPLY_NETWORK_MODE=mainnet',
+    )
+  })
+
+  test('RPC override replaces defaults', () => {
+    const [amoy] = loadNetworks({
+      LOPLY_NETWORKS: 'polygon-amoy',
+      RPC_URLS_POLYGON_AMOY: 'https://a.example, http://127.0.0.1:8545',
+    })
+    expect(amoy!.rpcUrls).toEqual(['https://a.example', 'http://127.0.0.1:8545'])
+  })
+
+  test('plain http to a remote RPC is refused', () => {
+    expect(() =>
+      loadNetworks({ LOPLY_NETWORKS: 'polygon-amoy', RPC_URLS_POLYGON_AMOY: 'http://rpc.example' }),
+    ).toThrow('https')
+  })
+
+  test('a bad RPC URL is reported without echoing it (it may hold an API key)', () => {
+    const secret = 'https//key-SECRET123@broken'
+    let message = ''
+    try {
+      loadNetworks({ LOPLY_NETWORKS: 'polygon-amoy', RPC_URLS_POLYGON_AMOY: secret })
+    } catch (error) {
+      message = (error as Error).message
+    }
+    expect(message).toContain('RPC_URLS_POLYGON_AMOY')
+    expect(message).not.toContain('SECRET123')
+  })
+})
+
+describe('validateNetwork', () => {
+  const base: EvmNetwork = {
+    id: 'polygon-amoy',
+    chain: 'polygon',
+    chainId: 80002,
+    testnet: true,
+    finality: 'finalized_tag',
+    rpcUrls: ['https://x.example'],
+    mandates: null,
+    tokens: {},
+  }
+  const usdt = '0xc2132D05D31c914a87C6611C10748AEb04B58e8F' as const
+
+  test('accepts a checksummed token', () => {
+    expect(validateNetwork({ ...base, tokens: { USDT: { address: usdt, decimals: 6 } } }).tokens.USDT!.address).toBe(usdt)
+  })
+
+  test('rejects a mistyped address with a broken checksum', () => {
+    const typo = '0xc2132D05D31c914a87C6611C10748AEb04B58e8f' as const // last char lower-cased
+    expect(() => validateNetwork({ ...base, tokens: { USDT: { address: typo, decimals: 6 } } })).toThrow('invalid address')
+  })
+
+  test('rejects the zero address', () => {
+    expect(() => validateNetwork({ ...base, mandates: '0x0000000000000000000000000000000000000000' })).toThrow('zero')
+  })
+
+  test.each([-1, 6.5, 37, Number.NaN])('rejects decimals=%p', (decimals) => {
+    expect(() => validateNetwork({ ...base, tokens: { USDT: { address: usdt, decimals } } })).toThrow('decimals')
+  })
+})

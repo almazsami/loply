@@ -1,0 +1,176 @@
+import { getAddress, isAddress, type Address } from 'viem'
+import { z } from 'zod'
+
+/**
+ * EVM networks and tokens Loply knows about. Sources and verification dates:
+ * - mainnet token addresses and decimals: ADR 0004; decimals re-read on-chain 2026-09-28.
+ * - chain ids: `eth_chainId` against the default RPCs below, 2026-09-28.
+ * - finality: `confirmation-service-spec.md` §finality - a block is final once it is not newer
+ *   than the block tagged `finalized`; both testnets answered that tag on 2026-09-28.
+ * Testnet contract and token addresses stay null until our own deployment exists.
+ */
+
+export type Chain = 'bsc' | 'polygon'
+export type NetworkId = 'bsc' | 'polygon' | 'bsc-testnet' | 'polygon-amoy'
+export type TokenSymbol = 'USDT' | 'USDC'
+
+export type TokenConfig = {
+  address: Address
+  /** Minimal units per token = 10^decimals. Never hard-code this anywhere else. */
+  decimals: number
+}
+
+export type EvmNetwork = {
+  id: NetworkId
+  chain: Chain
+  chainId: number
+  testnet: boolean
+  finality: 'finalized_tag'
+  rpcUrls: readonly string[]
+  mandates: Address | null
+  tokens: Partial<Record<TokenSymbol, TokenConfig>>
+}
+
+const catalog: Record<NetworkId, Omit<EvmNetwork, 'rpcUrls'> & { defaultRpcUrls: string[] }> = {
+  bsc: {
+    id: 'bsc',
+    chain: 'bsc',
+    chainId: 56,
+    testnet: false,
+    finality: 'finalized_tag',
+    defaultRpcUrls: ['https://bsc-rpc.publicnode.com', 'https://bsc-dataseed.bnbchain.org'],
+    mandates: null,
+    tokens: {
+      // Binance-Peg USDT. USDC on BNB is deliberately absent (ADR 0004).
+      USDT: { address: '0x55d398326f99059fF775485246999027B3197955', decimals: 18 },
+    },
+  },
+  polygon: {
+    id: 'polygon',
+    chain: 'polygon',
+    chainId: 137,
+    testnet: false,
+    finality: 'finalized_tag',
+    defaultRpcUrls: ['https://polygon-bor-rpc.publicnode.com'],
+    mandates: null,
+    tokens: {
+      USDT: { address: '0xc2132D05D31c914a87C6611C10748AEb04B58e8F', decimals: 6 },
+      // Native Circle USDC; bridged USDC.e (0x2791...4174) must never be used (ADR 0004).
+      USDC: { address: '0x3c499c542cEF5E3811e1192ce70d8cC03d5c3359', decimals: 6 },
+    },
+  },
+  'bsc-testnet': {
+    id: 'bsc-testnet',
+    chain: 'bsc',
+    chainId: 97,
+    testnet: true,
+    finality: 'finalized_tag',
+    defaultRpcUrls: ['https://bsc-testnet-rpc.publicnode.com', 'https://data-seed-prebsc-1-s1.bnbchain.org:8545'],
+    mandates: null,
+    tokens: {},
+  },
+  'polygon-amoy': {
+    id: 'polygon-amoy',
+    chain: 'polygon',
+    chainId: 80002,
+    testnet: true,
+    finality: 'finalized_tag',
+    // rpc-amoy.polygon.technology failed its TLS handshake on 2026-09-28; kept as a fallback.
+    defaultRpcUrls: [
+      'https://polygon-amoy-bor-rpc.publicnode.com',
+      'https://polygon-amoy.drpc.org',
+      'https://rpc-amoy.polygon.technology',
+    ],
+    mandates: null,
+    tokens: {},
+  },
+}
+
+const networkIds = Object.keys(catalog) as NetworkId[]
+
+const envSchema = z.object({
+  // Testnet and mainnet never run in one process: a mainnet address in a testnet config (or the
+  // reverse) is exactly the mistake that sends real money somewhere nobody controls.
+  LOPLY_NETWORK_MODE: z.enum(['testnet', 'mainnet']).default('testnet'),
+  LOPLY_NETWORKS: z.string().default('polygon-amoy,bsc-testnet'),
+})
+
+export class NetworkConfigError extends Error {
+  override name = 'NetworkConfigError'
+}
+
+/** `RPC_URLS_POLYGON_AMOY=https://a,https://b` overrides the defaults. URLs may embed API keys. */
+function rpcEnvName(id: NetworkId) {
+  return `RPC_URLS_${id.toUpperCase().replaceAll('-', '_')}`
+}
+
+export function loadNetworks(source: Record<string, string | undefined>): EvmNetwork[] {
+  const parsed = envSchema.safeParse(source)
+  if (!parsed.success) {
+    throw new NetworkConfigError(
+      `Invalid network settings: ${parsed.error.issues.map((i) => i.path.join('.')).join(', ')}`,
+    )
+  }
+  const { LOPLY_NETWORK_MODE: mode, LOPLY_NETWORKS: list } = parsed.data
+  const requested = [...new Set(list.split(',').map((s) => s.trim()).filter(Boolean))]
+  if (requested.length === 0) throw new NetworkConfigError('LOPLY_NETWORKS is empty')
+
+  return requested.map((raw) => {
+    if (!networkIds.includes(raw as NetworkId)) {
+      throw new NetworkConfigError(`Unknown network "${raw}". Known: ${networkIds.join(', ')}`)
+    }
+    const { defaultRpcUrls, ...entry } = catalog[raw as NetworkId]
+    if (entry.testnet !== (mode === 'testnet')) {
+      throw new NetworkConfigError(
+        `Network "${entry.id}" is ${entry.testnet ? 'a testnet' : 'mainnet'} but LOPLY_NETWORK_MODE=${mode}`,
+      )
+    }
+    return validateNetwork({ ...entry, rpcUrls: parseRpcUrls(entry.id, source[rpcEnvName(entry.id)]) ?? defaultRpcUrls })
+  })
+}
+
+function parseRpcUrls(id: NetworkId, value: string | undefined): string[] | undefined {
+  if (value === undefined || value.trim() === '') return undefined
+  const urls = value.split(',').map((s) => s.trim()).filter(Boolean)
+  for (const url of urls) {
+    let protocol = ''
+    try {
+      protocol = new URL(url).protocol
+    } catch {
+      // The value is never echoed: an RPC URL often carries a paid API key.
+      throw new NetworkConfigError(`${rpcEnvName(id)} contains an invalid URL`)
+    }
+    if (protocol !== 'https:' && !(protocol === 'http:' && isLoopback(url))) {
+      throw new NetworkConfigError(`${rpcEnvName(id)} must use https (http only for localhost)`)
+    }
+  }
+  return urls
+}
+
+function isLoopback(url: string) {
+  const host = new URL(url).hostname
+  return host === '127.0.0.1' || host === 'localhost' || host === '[::1]'
+}
+
+/** Rejects anything that would make amounts or addresses ambiguous. */
+export function validateNetwork(network: EvmNetwork): EvmNetwork {
+  const tokens: EvmNetwork['tokens'] = {}
+  for (const [symbol, token] of Object.entries(network.tokens) as [TokenSymbol, TokenConfig][]) {
+    if (!Number.isInteger(token.decimals) || token.decimals < 0 || token.decimals > 36) {
+      throw new NetworkConfigError(`${network.id} ${symbol}: decimals must be an integer 0..36`)
+    }
+    tokens[symbol] = { ...token, address: checkedAddress(`${network.id} ${symbol}`, token.address) }
+  }
+  return {
+    ...network,
+    mandates: network.mandates === null ? null : checkedAddress(`${network.id} mandates`, network.mandates),
+    tokens,
+  }
+}
+
+function checkedAddress(label: string, value: string): Address {
+  // strict: a mixed-case address must carry a valid EIP-55 checksum, which catches typos.
+  if (!isAddress(value, { strict: true })) throw new NetworkConfigError(`${label}: invalid address`)
+  if (/^0x0{40}$/i.test(value)) throw new NetworkConfigError(`${label}: zero address`)
+  return getAddress(value)
+}
