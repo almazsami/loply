@@ -8,6 +8,8 @@ evm_version = "cancun"
 optimizer = true
 optimizer_runs = 10_000
 bytecode_hash = "none"
+# Deploy scripts record testnet addresses here; nothing else may write.
+fs_permissions = [{ access = "write", path = "./deployments" }]
 remappings = [
     "@openzeppelin/contracts/=lib/openzeppelin-contracts/contracts/",
     "forge-std/=lib/forge-std/src/",

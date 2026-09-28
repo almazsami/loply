@@ -1,0 +1,10 @@
+Parts of this backend are adapted from the Vibe Coding Template.
+
+Vibe Coding Template
+Copyright 2026 Dima Sukharev
+Original repository: https://github.com/di-sukharev/vibe
+Licensed under the Apache License, Version 2.0 (see LICENSE.vibe).
+
+Adapted files keep a header naming their origin. Changes: removed auth, users,
+uploads, storage, email, outbox and job modules; reduced env and runtime to what
+Loply uses; renamed databases and compose project.
