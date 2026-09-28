@@ -16,8 +16,13 @@ export function backendTestFiles(backendRoot) {
   return {
     all,
     unit: all.filter(
-      (file) => !file.includes('.integration.test.') && !file.includes('.live.test.'),
+      (file) =>
+        !file.includes('.integration.test.') &&
+        !file.includes('.live.test.') &&
+        !file.includes('.anvil.test.'),
     ),
+    // Need Foundry: compiled contracts and a local anvil node, no Docker and no internet.
+    anvil: all.filter((file) => file.includes('.anvil.test.')),
     integration: all.filter((file) => file.includes('.integration.test.')),
     live: all.filter((file) => file.includes('.live.test.')),
   }
