@@ -85,8 +85,12 @@ const catalog: Record<NetworkId, Omit<EvmNetwork, 'rpcUrls'> & { defaultRpcUrls:
       'https://polygon-amoy.drpc.org',
       'https://rpc-amoy.polygon.technology',
     ],
-    mandates: null,
-    tokens: {},
+    // Our deployment of 2026-09-28, contracts/deployments/polygon-amoy.json. Same addresses as on
+    // BSC testnet: same deployer, same nonces.
+    mandates: '0x671c297D970e37d12214bF7723b7892c544732d0',
+    tokens: {
+      USDT: { address: '0xFdB1590f1E35D1243f1d62E63b6997bfcB471021', decimals: 6 },
+    },
   },
 }
 
