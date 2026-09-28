@@ -80,7 +80,7 @@
 **Этап 2. Тариф на реальных цифрах.** — *готов (25.09.2026): ADR 0004*
 Калькулятор дохода — в ADR 0004 (таблица для $2, $4, $10, $50); в кабинет — на этапе 7.
 
-**Этап 2a. Каркас бэкенда и контракт в тестнете.** — *готов для BSC testnet (28.09.2026); Amoy — ждёт тестовых POL*
+**Этап 2a. Каркас бэкенда и контракт в тестнете.** — *готов (28.09.2026), ждёт проверки владельцем и PR*
 Шаблон `di-sukharev/vibe` (Bun + Hono + Prisma + PostgreSQL, `docs/tooling.md`), локальная
 база, конфиг сетей и токенов (ADR 0004), интерфейс адаптера сети (`chain-adapter-spec.md`)
 и EVM-адаптер на чтение. Деплой `LoplyMandates` в BSC testnet и Polygon Amoy
@@ -94,7 +94,8 @@ EVM-адаптер на чтение (`getMandate`, `previewCharges`), внут�
 `0xFdB1590f1E35D1243f1d62E63b6997bfcB471021`, мандат №1 (`contracts/deployments/bsc-testnet.json`).
 Скрипты `contracts/script/testnet.sh`, двойная защита от мейннета. Тесты: 56 модульных, 29 на anvil,
 1 с базой, 114 forge; защиты проверены намеренными поломками.
-Осталось: деплой в Amoy (краны требуют 0,001 ETH в мейннете на адресе владельца).
+Polygon Amoy: те же адреса (тот же деплоер и nonce), мандат №1, `contracts/deployments/polygon-amoy.json`.
+Краны Amoy (Alchemy, QuickNode) требуют ETH и активность в мейннете Ethereum; сработал faucet.polygon.technology.
 
 **Этап 3. Сервис подтверждений.**
 Чтение событий, реорги, идемпотентность. По `docs/specs/confirmation-service-spec.md`.
