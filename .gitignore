@@ -14,8 +14,9 @@ keystore/
 # Foundry
 contracts/out/
 contracts/cache/
-contracts/broadcast/*/31337/
-contracts/broadcast/**/dry-run/
+# Forge broadcast logs: addresses are recorded in contracts/deployments/ instead
+contracts/broadcast/
+contracts/deployments/anvil.json
 
 # Node / Bun
 node_modules/

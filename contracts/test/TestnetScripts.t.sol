@@ -1,0 +1,73 @@
+// SPDX-License-Identifier: UNLICENSED
+pragma solidity 0.8.37;
+
+import {Test} from "forge-std/Test.sol";
+import {LoplyMandates} from "../src/LoplyMandates.sol";
+import {DeployTestnet} from "../script/DeployTestnet.s.sol";
+import {CreateTestMandate} from "../script/CreateTestMandate.s.sol";
+import {TestUSD} from "../script/testnet/TestUSD.sol";
+import {TestnetGuard} from "../script/testnet/TestnetGuard.sol";
+
+contract TestnetScriptsTest is Test {
+    uint256 internal deployerKey = 0xA11CE;
+    uint256 internal payerKey = 0xB0B;
+    address internal keeper = makeAddr("keeper");
+    address internal guardian = makeAddr("guardian");
+    address internal treasury = makeAddr("treasury");
+
+    DeployTestnet internal deployScript = new DeployTestnet();
+    CreateTestMandate internal mandateScript = new CreateTestMandate();
+
+    function _deploy() internal returns (LoplyMandates, TestUSD) {
+        return deployScript.deploy(deployerKey, keeper, guardian, treasury);
+    }
+
+    function test_deploy_setsRolesAndAllowsToken() public {
+        vm.chainId(97);
+        (LoplyMandates mandates, TestUSD token) = _deploy();
+        assertEq(mandates.owner(), vm.addr(deployerKey));
+        assertEq(mandates.keeper(), keeper);
+        assertEq(mandates.guardian(), guardian);
+        assertEq(mandates.treasury(), treasury);
+        assertTrue(mandates.tokenAllowed(address(token)));
+        assertEq(token.decimals(), 6);
+    }
+
+    function test_deploy_worksOnAmoy() public {
+        vm.chainId(80_002);
+        (LoplyMandates mandates,) = _deploy();
+        assertEq(mandates.owner(), vm.addr(deployerKey));
+    }
+
+    function test_deploy_refusesMainnets() public {
+        uint256[4] memory mainnets = [uint256(1), 56, 137, 42_161];
+        for (uint256 i; i < mainnets.length; ++i) {
+            vm.chainId(mainnets[i]);
+            vm.expectRevert(abi.encodeWithSelector(TestnetGuard.NotATestnet.selector, mainnets[i]));
+            _deploy();
+        }
+    }
+
+    function test_createMandate_isChargeable() public {
+        vm.chainId(97);
+        (LoplyMandates mandates, TestUSD token) = _deploy();
+        uint256 id = mandateScript.create(payerKey, mandates, token);
+
+        LoplyMandates.Mandate memory m = mandates.getMandate(id);
+        assertEq(m.payer, vm.addr(payerKey));
+        assertEq(m.price, 4e6);
+        assertEq(m.capPerPeriod, 8e6);
+        assertEq(m.period, 25 days);
+        (bool ok, LoplyMandates.Reason reason) = mandates.previewCharge(id, 4e6);
+        assertTrue(ok);
+        assertEq(uint8(reason), uint8(LoplyMandates.Reason.None));
+    }
+
+    function test_createMandate_refusesMainnet() public {
+        vm.chainId(97);
+        (LoplyMandates mandates, TestUSD token) = _deploy();
+        vm.chainId(56);
+        vm.expectRevert(abi.encodeWithSelector(TestnetGuard.NotATestnet.selector, 56));
+        mandateScript.create(payerKey, mandates, token);
+    }
+}
