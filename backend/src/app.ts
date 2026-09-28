@@ -2,14 +2,24 @@
 import { Hono } from 'hono'
 import { secureHeaders } from 'hono/secure-headers'
 
+import type { ChainAdapter } from './chains/adapter'
+import type { EvmNetwork } from './chains/networks'
 import type { DbClient } from './db'
+import { createInternalMandateRoutes } from './http/mandates'
 import { createReadinessProbe } from './http/readiness'
 
 type CreateAppOptions = {
   prisma: Pick<DbClient, '$queryRaw'>
+  chains?: Map<string, { adapter: ChainAdapter; network: EvmNetwork }>
+  /** Internal routes have no authentication; they exist only while the server is loopback-bound. */
+  exposeInternal?: boolean
 }
 
-export function createApp({ prisma }: CreateAppOptions) {
+export function isLoopbackHost(host: string) {
+  return host === '127.0.0.1' || host === 'localhost' || host === '::1'
+}
+
+export function createApp({ prisma, chains = new Map(), exposeInternal = false }: CreateAppOptions) {
   const app = new Hono()
 
   app.use(secureHeaders())
@@ -26,6 +36,10 @@ export function createApp({ prisma }: CreateAppOptions) {
       ? c.json({ status: 'ok' }, 200)
       : c.json({ status: 'unavailable' }, 503),
   )
+
+  if (exposeInternal) {
+    app.route('/internal/chain/mandates', createInternalMandateRoutes(chains))
+  }
 
   app.notFound((c) => c.json({ error: { code: 'NOT_FOUND', message: 'Route not found' } }, 404))
   app.onError((error, c) => {

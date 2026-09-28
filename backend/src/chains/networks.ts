@@ -7,7 +7,7 @@ import { z } from 'zod'
  * - chain ids: `eth_chainId` against the default RPCs below, 2026-09-28.
  * - finality: `confirmation-service-spec.md` §finality - a block is final once it is not newer
  *   than the block tagged `finalized`; both testnets answered that tag on 2026-09-28.
- * Testnet contract and token addresses stay null until our own deployment exists.
+ * Testnet contract and token addresses are our own deployments (contracts/deployments/).
  */
 
 export type Chain = 'bsc' | 'polygon'
@@ -66,8 +66,12 @@ const catalog: Record<NetworkId, Omit<EvmNetwork, 'rpcUrls'> & { defaultRpcUrls:
     testnet: true,
     finality: 'finalized_tag',
     defaultRpcUrls: ['https://bsc-testnet-rpc.publicnode.com', 'https://data-seed-prebsc-1-s1.bnbchain.org:8545'],
-    mandates: null,
-    tokens: {},
+    // Our deployment of 2026-09-28, contracts/deployments/bsc-testnet.json.
+    mandates: '0x671c297D970e37d12214bF7723b7892c544732d0',
+    tokens: {
+      // Worthless TestUSD standing in for USDT; 6 decimals like USDT on Polygon.
+      USDT: { address: '0xFdB1590f1E35D1243f1d62E63b6997bfcB471021', decimals: 6 },
+    },
   },
   'polygon-amoy': {
     id: 'polygon-amoy',

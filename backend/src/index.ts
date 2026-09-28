@@ -1,10 +1,14 @@
 // Adapted from di-sukharev/vibe.
-import { createApp } from './app'
+import { createApp, isLoopbackHost } from './app'
 import { createBackendRuntime } from './runtime'
 import { shutdownBackend } from './shutdown'
 
 const runtime = createBackendRuntime()
-const app = createApp({ prisma: runtime.prisma })
+const app = createApp({
+  prisma: runtime.prisma,
+  chains: runtime.chains,
+  exposeInternal: isLoopbackHost(runtime.env.HOST),
+})
 
 const server = Bun.serve({
   hostname: runtime.env.HOST,
@@ -13,6 +17,7 @@ const server = Bun.serve({
 })
 
 console.log(`Backend listening on ${server.url}`)
+console.log(`Networks: ${[...runtime.chains.keys()].join(', ')}`)
 
 let shuttingDown = false
 
