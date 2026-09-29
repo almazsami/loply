@@ -1,7 +1,7 @@
 import { expect, test } from 'bun:test'
 
 import { contractReasons } from '../adapter'
-import { loplyMandatesReadAbi } from './abi'
+import { loplyMandatesEventsAbi, loplyMandatesReadAbi } from './abi'
 import { artifact } from './anvil-harness'
 
 test('hand-kept ABI matches the compiled contract', async () => {
@@ -11,6 +11,17 @@ test('hand-kept ABI matches the compiled contract', async () => {
     const shape = (params: readonly unknown[]) => JSON.stringify(params, ['type', 'components'])
     expect(shape(compiled.inputs)).toBe(shape(entry.inputs))
     expect(shape(compiled.outputs)).toBe(shape(entry.outputs))
+  }
+})
+
+test('hand-kept event ABI matches the compiled contract', async () => {
+  const { abi } = await artifact('LoplyMandates.sol', 'LoplyMandates')
+  for (const entry of loplyMandatesEventsAbi) {
+    const compiled = abi.find((e) => e.type === 'event' && e.name === entry.name) as unknown as { inputs: unknown[] }
+    expect(compiled).toBeDefined()
+    // Order, types and which fields are indexed all change how a log decodes.
+    const shape = (params: readonly unknown[]) => JSON.stringify(params, ['name', 'type', 'indexed'])
+    expect(shape(compiled.inputs)).toBe(shape(entry.inputs))
   }
 })
 

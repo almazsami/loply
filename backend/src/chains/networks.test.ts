@@ -20,6 +20,16 @@ describe('loadNetworks', () => {
     expect(polygon!.tokens.USDC!.address).toBe('0x3c499c542cEF5E3811e1192ce70d8cC03d5c3359')
   })
 
+  test('testnet contract, start block and treasury match the recorded deployments', async () => {
+    for (const net of loadNetworks({})) {
+      const file = new URL(`../../../contracts/deployments/${net.id}.json`, import.meta.url)
+      const deployment = await Bun.file(file).json()
+      expect(net.mandates).toBe(deployment.mandates)
+      expect(net.startBlock).toBe(BigInt(deployment.scanFromBlock))
+      expect(net.treasuries).toEqual([deployment.treasury])
+    }
+  })
+
   test('rejects an unknown network', () => {
     expect(() => loadNetworks({ LOPLY_NETWORKS: 'ethereum' })).toThrow(NetworkConfigError)
   })
@@ -70,6 +80,8 @@ describe('validateNetwork', () => {
     finality: 'finalized_tag',
     rpcUrls: ['https://x.example'],
     mandates: null,
+    startBlock: null,
+    treasuries: [],
     tokens: {},
   }
   const usdt = '0xc2132D05D31c914a87C6611C10748AEb04B58e8F' as const

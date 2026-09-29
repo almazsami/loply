@@ -62,10 +62,64 @@ export type MandateState = {
 export type ChargeRequest = { mandate: MandateRef; amount: Units; chargeRef: string }
 export type ChargePreview = { req: ChargeRequest; ok: boolean; reason: ChargeReason }
 
+/** A block as the node saw it. The hash is what tells two forks at the same height apart. */
+export type BlockRef = { number: bigint; hash: string }
+
+/** The head and the newest block the network itself declares final (EVM: the `finalized` tag). */
+export type ChainTip = { latest: BlockRef; finalized: BlockRef }
+
+/** Decoded facts from the chain. Amounts in minimal token units; ids are the contract's ids. */
+export type ChainEvent =
+  | {
+      kind: 'mandate_created'
+      mandateId: bigint
+      payer: Address
+      token: Address
+      price: Units
+      capPerPeriod: Units
+      period: number
+      maxCycles: number
+      expiry: number
+      checkoutRef: string
+    }
+  | {
+      kind: 'charged'
+      mandateId: bigint
+      payer: Address
+      token: Address
+      treasury: Address
+      amount: Units
+      cycle: number
+      chargedInWindow: Units
+      chargeRef: string
+    }
+  | { kind: 'charge_failed'; mandateId: bigint; chargeRef: string; reason: ChargeReason }
+  | { kind: 'mandate_cancelled'; mandateId: bigint }
+  | { kind: 'cap_updated'; mandateId: bigint; oldCap: Units; newCap: Units }
+  | { kind: 'treasury_changed'; previousTreasury: Address; newTreasury: Address }
+  /** Tokens reached a treasury in a transaction with no matching `Charged`: nobody's money yet. */
+  | { kind: 'treasury_inflow'; token: Address; from: Address; to: Address; amount: Units }
+
+export type Observed = {
+  network: NetworkId
+  /** Idempotency key, chain-adapter-spec §1. EVM: `txHash:logIndex`. */
+  eventId: string
+  tx: string
+  block: BlockRef
+  event: ChainEvent
+}
+
 export interface ChainAdapter {
   readonly network: NetworkId
   getMandate(ref: MandateRef): Promise<MandateState | null>
   previewCharges(reqs: ChargeRequest[]): Promise<ChargePreview[]>
+
+  // Confirmation service. Every method throws ChainUnavailableError rather than answer partially.
+  tip(): Promise<ChainTip>
+  /** The canonical block at this height right now. */
+  blockAt(number: bigint): Promise<BlockRef>
+  /** Our events in [from, to], ordered by position in the chain. */
+  events(from: bigint, to: bigint): Promise<Observed[]>
 }
 
 /** The caller asked about something this adapter must not answer for. */

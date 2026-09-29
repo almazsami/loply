@@ -28,6 +28,13 @@ export type EvmNetwork = {
   finality: 'finalized_tag'
   rpcUrls: readonly string[]
   mandates: Address | null
+  /** Block the mandates contract was deployed at: event scanning starts here. */
+  startBlock: bigint | null
+  /**
+   * Treasury addresses of this contract, current and past. A token transfer into one of them that
+   * no `Charged` event explains is recorded as `unattributed`.
+   */
+  treasuries: readonly Address[]
   tokens: Partial<Record<TokenSymbol, TokenConfig>>
 }
 
@@ -40,6 +47,8 @@ const catalog: Record<NetworkId, Omit<EvmNetwork, 'rpcUrls'> & { defaultRpcUrls:
     finality: 'finalized_tag',
     defaultRpcUrls: ['https://bsc-rpc.publicnode.com', 'https://bsc-dataseed.bnbchain.org'],
     mandates: null,
+    startBlock: null,
+    treasuries: [],
     tokens: {
       // Binance-Peg USDT. USDC on BNB is deliberately absent (ADR 0004).
       USDT: { address: '0x55d398326f99059fF775485246999027B3197955', decimals: 18 },
@@ -53,6 +62,8 @@ const catalog: Record<NetworkId, Omit<EvmNetwork, 'rpcUrls'> & { defaultRpcUrls:
     finality: 'finalized_tag',
     defaultRpcUrls: ['https://polygon-bor-rpc.publicnode.com'],
     mandates: null,
+    startBlock: null,
+    treasuries: [],
     tokens: {
       USDT: { address: '0xc2132D05D31c914a87C6611C10748AEb04B58e8F', decimals: 6 },
       // Native Circle USDC; bridged USDC.e (0x2791...4174) must never be used (ADR 0004).
@@ -68,6 +79,8 @@ const catalog: Record<NetworkId, Omit<EvmNetwork, 'rpcUrls'> & { defaultRpcUrls:
     defaultRpcUrls: ['https://bsc-testnet-rpc.publicnode.com', 'https://data-seed-prebsc-1-s1.bnbchain.org:8545'],
     // Our deployment of 2026-09-28, contracts/deployments/bsc-testnet.json.
     mandates: '0x671c297D970e37d12214bF7723b7892c544732d0',
+    startBlock: 133674293n,
+    treasuries: ['0x40e2Ccc53eCc3C2f61E628A01031143774B0af20'],
     tokens: {
       // Worthless TestUSD standing in for USDT; 6 decimals like USDT on Polygon.
       USDT: { address: '0xFdB1590f1E35D1243f1d62E63b6997bfcB471021', decimals: 6 },
@@ -88,6 +101,8 @@ const catalog: Record<NetworkId, Omit<EvmNetwork, 'rpcUrls'> & { defaultRpcUrls:
     // Our deployment of 2026-09-28, contracts/deployments/polygon-amoy.json. Same addresses as on
     // BSC testnet: same deployer, same nonces.
     mandates: '0x671c297D970e37d12214bF7723b7892c544732d0',
+    startBlock: 48781737n,
+    treasuries: ['0x40e2Ccc53eCc3C2f61E628A01031143774B0af20'],
     tokens: {
       USDT: { address: '0xFdB1590f1E35D1243f1d62E63b6997bfcB471021', decimals: 6 },
     },
@@ -172,6 +187,7 @@ export function validateNetwork(network: EvmNetwork): EvmNetwork {
   return {
     ...network,
     mandates: network.mandates === null ? null : checkedAddress(`${network.id} mandates`, network.mandates),
+    treasuries: network.treasuries.map((t, i) => checkedAddress(`${network.id} treasury ${i}`, t)),
     tokens,
   }
 }
