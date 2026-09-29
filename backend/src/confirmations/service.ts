@@ -40,6 +40,11 @@ export type ConfirmationOptions = {
   /** Blocks per read, spec §2: public nodes fail on wide `eth_getLogs`. */
   maxRange?: bigint
   log?: (line: Record<string, unknown>) => void
+  /**
+   * Reads for the `seen` pass (display only, never money): one fast provider. Defaults to `adapter`.
+   * Keeps the second provider's paid-or-limited quota for the final pass.
+   */
+  seenAdapter?: ChainAdapter
   /** Alert when the final cursor trails the head by more blocks than this (spec §5). */
   lagAlertBlocks?: bigint
   /** Test-only: runs inside the database transaction just before it commits. */
@@ -57,6 +62,8 @@ const txOptions = { timeout: 30_000, maxWait: 10_000 }
 export function createConfirmationService(options: ConfirmationOptions) {
   const { prisma, adapter, startBlock } = options
   const network = adapter.network
+  const fast = options.seenAdapter ?? adapter
+  if (fast.network !== network) throw new Error('seenAdapter must be for the same network')
   const maxRange = options.maxRange ?? 1000n
   // Logs carry network and block positions only: no addresses, no amounts (CLAUDE.md §4).
   const log = options.log ?? ((line) => console.log(JSON.stringify(json({ service: 'confirmations', network, ...line }))))
@@ -77,7 +84,8 @@ export function createConfirmationService(options: ConfirmationOptions) {
     let final = rows.find((r) => r.kind === 'final')
     if (!seen || !final) {
       // Start just before the deployment block; its hash lets the first run notice a reorg too.
-      const origin = startBlock > 0n ? await adapter.blockAt(startBlock - 1n) : { number: -1n, hash: '0x' }
+      // Read from the fast provider: the final pass re-checks this block with every provider anyway.
+      const origin = startBlock > 0n ? await fast.blockAt(startBlock - 1n) : { number: -1n, hash: '0x' }
       const data = { network, blockNumber: origin.number, blockHash: origin.hash }
       await prisma.chainCursor.createMany({
         data: [
@@ -94,11 +102,11 @@ export function createConfirmationService(options: ConfirmationOptions) {
     }
   }
 
-  async function isCanonical(ref: BlockRef, head: BlockRef) {
+  async function isCanonical(ref: BlockRef, head: BlockRef, source: ChainAdapter) {
     if (ref.number < 0n) return true
     // A reorg to a shorter chain: the height we stopped at does not exist (yet) on the new fork.
     if (ref.number > head.number) return false
-    return (await adapter.blockAt(ref.number)).hash === ref.hash
+    return (await source.blockAt(ref.number)).hash === ref.hash
   }
 
   async function moveCursor(tx: Tx, kind: 'seen' | 'final', from: BlockRef, to: BlockRef) {
@@ -110,17 +118,17 @@ export function createConfirmationService(options: ConfirmationOptions) {
   }
 
   /** Reads [cursor+1, limit] and returns the range end as the node sees it now. */
-  async function readRange(cursor: BlockRef, limit: bigint) {
+  async function readRange(cursor: BlockRef, limit: bigint, source: ChainAdapter) {
     const from = cursor.number + 1n
     const to = min(cursor.number + maxRange, limit)
     if (from > to) return null
-    const end = await adapter.blockAt(to)
-    const events = await adapter.events(from, to)
+    const end = await source.blockAt(to)
+    const events = await source.events(from, to)
     return { from, to, end, events }
   }
 
   async function seenPass(seen: BlockRef, head: BlockRef) {
-    const range = await readRange(seen, head.number)
+    const range = await readRange(seen, head.number, fast)
     if (!range) return null
     const inserted = await prisma.$transaction(async (tx) => {
       const { count } = await tx.chainEvent.createMany({
@@ -135,7 +143,7 @@ export function createConfirmationService(options: ConfirmationOptions) {
   }
 
   async function finalPass(final: BlockRef, finalized: BlockRef) {
-    const range = await readRange(final, finalized.number)
+    const range = await readRange(final, finalized.number, adapter)
     if (!range) return null
     if (range.to === finalized.number && range.end.hash !== finalized.hash) {
       throw new ChainUnavailableError(`${network}: nodes disagree on the finalized block`)
@@ -231,11 +239,15 @@ export function createConfirmationService(options: ConfirmationOptions) {
     return { from: range.from, to: range.to, ...result }
   }
 
-  async function runOnce(): Promise<ConfirmationReport> {
+  /**
+   * One range of each pass. `{ final: false }` runs only the cheap `seen` pass on `seenAdapter`
+   * (the worker does that every few seconds and the final pass about once a minute).
+   */
+  async function runOnce({ final: withFinal = true }: { final?: boolean } = {}): Promise<ConfirmationReport> {
     const halted = await prisma.chainHalt.findUnique({ where: { network } })
     if (halted) return { halted: halted.reason }
 
-    const tip = await adapter.tip()
+    const tip = await (withFinal ? adapter : fast).tip()
     if (tip.finalized.number > tip.latest.number) {
       throw new ChainUnavailableError(`${network}: finalized block is ahead of the head`)
     }
@@ -244,15 +256,15 @@ export function createConfirmationService(options: ConfirmationOptions) {
     // The chain's own finality must never go backwards, and a block we treated as final must stay.
     // (The starting cursor is not a finality observation: right after a deploy it may be ahead.)
     // Only when every provider says so: one lagging replica must not stop a network.
-    if (final.number >= startBlock && tip.finalizedHighest < final.number) {
+    if (withFinal && final.number >= startBlock && tip.finalizedHighest < final.number) {
       return halt('finality_regressed', { cursor: final.number, finalized: tip.finalizedHighest })
     }
-    if (!(await isCanonical(final, tip.latest))) {
+    if (withFinal && !(await isCanonical(final, tip.latest, adapter))) {
       return halt('final_reorg', { block: final.number, expected: final.hash })
     }
 
     let reorg = false
-    if (seen.number < final.number || !(await isCanonical(seen, tip.latest))) {
+    if (seen.number < final.number || !(await isCanonical(seen, tip.latest, fast))) {
       // A fork replaced blocks we read. Everything above the final cursor is read again; rows from
       // the lost fork stay `seen` until the final pass marks them reverted.
       reorg = seen.number >= final.number
@@ -270,18 +282,26 @@ export function createConfirmationService(options: ConfirmationOptions) {
     let seenResult, finalResult
     try {
       seenResult = await seenPass(seen, tip.latest)
+    } catch (error) {
+      // One unverified provider must not be able to halt a network: skip the display pass and let
+      // the final pass, read from every provider, decide.
+      if (!(error instanceof UnknownTreasuryError)) throw error
+      log({ level: 'warn', event: 'seen_unknown_treasury' })
+      seenResult = null
+    }
+    try {
       // A provider lagging behind our final cursor: wait for it, do not finalize meanwhile.
-      finalResult = tip.finalized.number < final.number ? null : await finalPass(final, tip.finalized)
+      finalResult = !withFinal || tip.finalized.number < final.number ? null : await finalPass(final, tip.finalized)
     } catch (error) {
       if (error instanceof UnknownTreasuryError) return halt('unknown_treasury', { message: error.message })
       throw error
     }
     const finalAt = finalResult ? finalResult.to : final.number
     const seenAt = seenResult ? seenResult.to : seen.number
-    const caughtUp = seenAt >= tip.latest.number && finalAt >= tip.finalized.number
+    const caughtUp = seenAt >= tip.latest.number && (!withFinal || finalAt >= tip.finalized.number)
     const lag = tip.latest.number - finalAt
     // Caught up yet far from the head: the network's finality (or our view of it) has stalled.
-    if (caughtUp && lag > (options.lagAlertBlocks ?? 5_000n)) log({ level: 'alert', event: 'finality_stalled', lag })
+    if (withFinal && caughtUp && lag > (options.lagAlertBlocks ?? 5_000n)) log({ level: 'alert', event: 'finality_stalled', lag })
     return { halted: null, seen: seenResult, final: finalResult, reorg, caughtUp, lag }
   }
 

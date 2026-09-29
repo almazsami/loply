@@ -367,6 +367,29 @@ test('R3. a treasury change proposal is recorded as an incident', async () => {
   expect((await rows()).map((r) => [r.kind, r.status])).toEqual([['treasury_proposed', 'final']])
 })
 
+test('the seen pass uses only its own provider; the final pass runs only when asked', async () => {
+  await f.node.send(f.charge(mandateId, PRICE, f.ref(207)))
+  await finalize()
+  const calls: string[] = []
+  const counting = provider(async (args) => {
+    calls.push(args.method)
+    return undefined
+  })
+  const svc = createConfirmationService({
+    prisma,
+    adapter: createEvmAdapter(f.network, undefined, [counting]),
+    seenAdapter: createEvmAdapter(f.network, undefined, [direct()]),
+    startBlock,
+    log: () => {},
+  })
+  await svc.runOnce({ final: false })
+  expect(calls.filter((m) => m !== 'eth_chainId')).toEqual([])
+  expect((await rows()).map((r) => r.status)).toEqual(['seen'])
+  await svc.catchUp()
+  expect(calls).toContain('eth_getLogs')
+  expect((await rows()).map((r) => r.status)).toEqual(['final'])
+})
+
 /** Same cleanup as beforeEach, keeping the start block. */
 async function beforeEachAgain() {
   const network = f.network.id
