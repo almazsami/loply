@@ -66,7 +66,13 @@ export type ChargePreview = { req: ChargeRequest; ok: boolean; reason: ChargeRea
 export type BlockRef = { number: bigint; hash: string }
 
 /** The head and the newest block the network itself declares final (EVM: the `finalized` tag). */
-export type ChainTip = { latest: BlockRef; finalized: BlockRef }
+export type ChainTip = {
+  /** The most cautious answer across providers: lowest head, lowest finalized block. */
+  latest: BlockRef
+  finalized: BlockRef
+  /** Highest finalized height any provider reported: finality "went back" only if even this did. */
+  finalizedHighest: bigint
+}
 
 /** Decoded facts from the chain. Amounts in minimal token units; ids are the contract's ids. */
 export type ChainEvent =
@@ -96,6 +102,7 @@ export type ChainEvent =
   | { kind: 'charge_failed'; mandateId: bigint; chargeRef: string; reason: ChargeReason }
   | { kind: 'mandate_cancelled'; mandateId: bigint }
   | { kind: 'cap_updated'; mandateId: bigint; oldCap: Units; newCap: Units }
+  | { kind: 'treasury_proposed'; newTreasury: Address; eta: bigint }
   | { kind: 'treasury_changed'; previousTreasury: Address; newTreasury: Address }
   /** Tokens reached a treasury in a transaction with no matching `Charged`: nobody's money yet. */
   | { kind: 'treasury_inflow'; token: Address; from: Address; to: Address; amount: Units }
@@ -120,6 +127,8 @@ export interface ChainAdapter {
   blockAt(number: bigint): Promise<BlockRef>
   /** Our events in [from, to], ordered by position in the chain. */
   events(from: bigint, to: bigint): Promise<Observed[]>
+  /** Confirms the event against its transaction receipt; throws ChainUnavailableError otherwise. */
+  verify(observed: Observed): Promise<void>
 }
 
 /** The caller asked about something this adapter must not answer for. */

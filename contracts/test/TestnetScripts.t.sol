@@ -106,4 +106,10 @@ contract TestnetScriptsTest is Test {
         vm.expectRevert(abi.encodeWithSelector(TestnetGuard.NotATestnet.selector, 56));
         chargeScript.stray(payerKey, token, treasury, 1e6);
     }
+
+    function test_fund_refusesMainnet() public {
+        vm.chainId(56);
+        vm.expectRevert(abi.encodeWithSelector(TestnetGuard.NotATestnet.selector, 56));
+        chargeScript.fund(deployerKey, makeAddr("payer"), 1 ether);
+    }
 }

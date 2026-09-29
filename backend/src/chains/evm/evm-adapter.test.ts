@@ -12,6 +12,7 @@ const network: EvmNetwork = validateNetwork({
   chainId: 80002,
   testnet: true,
   finality: 'finalized_tag',
+  confirmQuorum: 1,
   rpcUrls: ['http://127.0.0.1:1'],
   mandates,
   startBlock: null,

@@ -1,10 +1,11 @@
 // Confirmation worker. `bun run confirmations` loops over the configured networks every few seconds;
 // `bun run confirmations --once` catches up once and prints what it did (used for testnet checks).
+import { ChainMismatchError, ChainUnavailableError } from '../chains/adapter'
 import { createEvmAdapter } from '../chains/evm/evm-adapter'
 import { loadNetworks } from '../chains/networks'
 import { createPrisma } from '../db'
 import { localDatabaseUrl } from '../local-db'
-import { createConfirmationService } from './service'
+import { createConfirmationService, CursorMovedError } from './service'
 
 const once = process.argv.includes('--once')
 let stopping = false
@@ -31,7 +32,11 @@ async function pass() {
       }
     } catch (error) {
       // One network failing never stops the others; its cursor has not moved.
-      console.error(plain({ network: service.network, error: error instanceof Error ? error.message : String(error) }))
+      // Our own error texts only: a database or viem error may quote an address, an amount or an RPC
+      // URL with an API key in it (CLAUDE.md §4). Those are reduced to their class name.
+      const ours = error instanceof ChainUnavailableError || error instanceof ChainMismatchError || error instanceof CursorMovedError
+      const text = ours ? (error as Error).message : error instanceof Error ? error.name : 'unknown error'
+      console.error(plain({ network: service.network, error: text }))
     }
   }
 }

@@ -40,6 +40,7 @@ function appWith(adapter: Partial<ChainAdapter>, exposeInternal = true) {
     tip: unused,
     blockAt: unused,
     events: unused,
+    verify: unused,
     getMandate: async (r) => {
       calls.push('getMandate')
       return adapter.getMandate ? adapter.getMandate(r) : mandate

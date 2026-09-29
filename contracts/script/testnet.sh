@@ -22,7 +22,10 @@ esac
 
 env_file="${LOPLY_TESTNET_ENV:-$HOME/.loply/testnet.env}"
 [[ -r "$env_file" ]] || { echo "Key file $env_file not found" >&2; exit 1; }
-set -a; source "$env_file"; set +a
+# Sourced, not exported: each command below gets only the one key it needs, through its environment
+# (never on the command line, where `ps` shows it). Addresses are public and exported.
+source "$env_file"
+export DEPLOYER_ADDRESS KEEPER_ADDRESS GUARDIAN_ADDRESS TREASURY_ADDRESS PAYER_ADDRESS
 
 # The deployer key may hold real funds on a mainnet: refuse any node that is not the expected testnet.
 actual=$(cast chain-id --rpc-url "$rpc")
@@ -43,9 +46,9 @@ case "$action" in
     have_gwei=$(cast to-unit "$(cast balance "$DEPLOYER_ADDRESS" --rpc-url "$rpc")" gwei); have_gwei=${have_gwei%.*}
     (( have_gwei >= need_gwei )) || { echo "Need about $(cast from-wei "$need_gwei" gwei) native coin for the deploy, have $(cast from-wei "$have_gwei" gwei). Stopping." >&2; exit 1; }
     echo "Simulating..."
-    forge script script/DeployTestnet.s.sol --rpc-url "$rpc" --quiet
+    DEPLOYER_PRIVATE_KEY=$DEPLOYER_PRIVATE_KEY forge script script/DeployTestnet.s.sol --rpc-url "$rpc" --quiet
     echo "Broadcasting..."
-    LOPLY_WRITE_DEPLOYMENT=1 forge script script/DeployTestnet.s.sol --rpc-url "$rpc" --broadcast --slow --quiet ${gas_args[@]+"${gas_args[@]}"}
+    DEPLOYER_PRIVATE_KEY=$DEPLOYER_PRIVATE_KEY LOPLY_WRITE_DEPLOYMENT=1 forge script script/DeployTestnet.s.sol --rpc-url "$rpc" --broadcast --slow --quiet ${gas_args[@]+"${gas_args[@]}"}
     mandates=$(jq -r .mandates "$deployment"); token=$(jq -r .token "$deployment")
     # The file is written during simulation; trust it only once both contracts exist on-chain.
     for a in "$mandates" "$token"; do
@@ -61,12 +64,13 @@ case "$action" in
     # The payer needs gas for three transactions; top it up from the deployer with test coins.
     if [[ "$(cast balance "$PAYER_ADDRESS" --rpc-url "$rpc")" -lt "$(cast to-wei "${payer_gas%ether}")" ]]; then
       echo "Funding payer with $payer_gas of test coin for gas..."
-      cast send "$PAYER_ADDRESS" --value "$payer_gas" --private-key "$DEPLOYER_PRIVATE_KEY" --rpc-url "$rpc" ${gas_args[@]+"${gas_args[@]/--with-gas-price/--gas-price}"} >/dev/null
+      DEPLOYER_PRIVATE_KEY=$DEPLOYER_PRIVATE_KEY FUND_WEI=$(cast to-wei "${payer_gas%ether}") \
+        forge script script/TestCharge.s.sol --sig "runFundPayer()" --rpc-url "$rpc" --broadcast --slow --quiet ${gas_args[@]+"${gas_args[@]}"} >/dev/null
     fi
     echo "Simulating..."
-    forge script script/CreateTestMandate.s.sol --rpc-url "$rpc" --quiet
+    PAYER_PRIVATE_KEY=$PAYER_PRIVATE_KEY forge script script/CreateTestMandate.s.sol --rpc-url "$rpc" --quiet
     echo "Broadcasting..."
-    forge script script/CreateTestMandate.s.sol --rpc-url "$rpc" --broadcast --slow --quiet ${gas_args[@]+"${gas_args[@]}"}
+    PAYER_PRIVATE_KEY=$PAYER_PRIVATE_KEY forge script script/CreateTestMandate.s.sol --rpc-url "$rpc" --broadcast --slow --quiet ${gas_args[@]+"${gas_args[@]}"}
     id=$(cast call "$MANDATES_ADDRESS" 'mandateCount()(uint256)' --rpc-url "$rpc")
     echo "Mandate created. Backend reference:"; echo "  $network:$MANDATES_ADDRESS:$id"; link "$MANDATES_ADDRESS"
     ;;
@@ -75,17 +79,19 @@ case "$action" in
     export MANDATES_ADDRESS=$(jq -r .mandates "$deployment") TOKEN_ADDRESS=$(jq -r .token "$deployment") TREASURY_ADDRESS=$(jq -r .treasury "$deployment")
     if [[ "$action" == charge ]]; then
       export MANDATE_ID="${3:?mandate id}" AMOUNT="${4:?amount in minimal units}"; sig="run()"; who=$KEEPER_ADDRESS
+      key_env=(KEEPER_PRIVATE_KEY="$KEEPER_PRIVATE_KEY")
     else
       export AMOUNT="${3:?amount in minimal units}"; sig="runStray()"; who=$PAYER_ADDRESS
+      key_env=(PAYER_PRIVATE_KEY="$PAYER_PRIVATE_KEY")
     fi
     [[ "$AMOUNT" =~ ^[1-9][0-9]*$ ]] || { echo "Amount must be a positive integer in minimal units" >&2; exit 1; }
     echo "Sender balance: $(cast balance "$who" --ether --rpc-url "$rpc")"
     echo "Simulating..."
-    forge script script/TestCharge.s.sol --sig "$sig" --rpc-url "$rpc" --quiet
+    env "${key_env[@]}" forge script script/TestCharge.s.sol --sig "$sig" --rpc-url "$rpc" --quiet
     echo "Broadcasting..."
     # x2 gas: the contract reverts with OutOfGas() when too little gas is left for the transfer
     # (anti-griefing, spec §5), and forge's estimate lands just under that reserve (seen 2026-09-29).
-    forge script script/TestCharge.s.sol --sig "$sig" --rpc-url "$rpc" --broadcast --slow --quiet --gas-estimate-multiplier 200 ${gas_args[@]+"${gas_args[@]}"}
+    env "${key_env[@]}" forge script script/TestCharge.s.sol --sig "$sig" --rpc-url "$rpc" --broadcast --slow --quiet --gas-estimate-multiplier 200 ${gas_args[@]+"${gas_args[@]}"}
     tx=$(jq -r '.transactions[-1].hash' "broadcast/TestCharge.s.sol/$chain_id/${sig%()}-latest.json" 2>/dev/null || true)
     echo "Sent: $tx"; [[ -n "$explorer" && -n "$tx" ]] && echo "  $explorer/tx/$tx" || true
     ;;

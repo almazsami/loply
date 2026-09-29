@@ -13,7 +13,11 @@ describe('loadNetworks', () => {
   })
 
   test('mainnet tokens carry the decimals from ADR 0004', () => {
-    const [bsc, polygon] = loadNetworks({ LOPLY_NETWORK_MODE: 'mainnet', LOPLY_NETWORKS: 'bsc,polygon' })
+    const [bsc, polygon] = loadNetworks({
+      LOPLY_NETWORK_MODE: 'mainnet',
+      LOPLY_NETWORKS: 'bsc,polygon',
+      RPC_URLS_BSC: 'https://a.example,https://b.example',
+    })
     expect(bsc!.tokens.USDT!.decimals).toBe(18)
     expect(bsc!.tokens.USDC).toBeUndefined()
     expect(polygon!.tokens.USDT!.decimals).toBe(6)
@@ -28,6 +32,20 @@ describe('loadNetworks', () => {
       expect(net.startBlock).toBe(BigInt(deployment.scanFromBlock))
       expect(net.treasuries).toEqual([deployment.treasury])
     }
+  })
+
+  test('mainnet needs two independent providers, testnet may run on one', () => {
+    const [polygon] = loadNetworks({ LOPLY_NETWORK_MODE: 'mainnet', LOPLY_NETWORKS: 'polygon' })
+    expect(new Set(polygon!.rpcUrls).size).toBeGreaterThanOrEqual(2)
+    expect(polygon!.confirmQuorum).toBe(2)
+    // BSC has no second free provider for logs: mainnet refuses to start until one is configured.
+    expect(() => loadNetworks({ LOPLY_NETWORK_MODE: 'mainnet', LOPLY_NETWORKS: 'bsc' })).toThrow('at least two')
+    const [bsc] = loadNetworks({ LOPLY_NETWORK_MODE: 'mainnet', LOPLY_NETWORKS: 'bsc', RPC_URLS_BSC: 'https://a.example,https://b.example' })
+    expect(bsc!.confirmQuorum).toBe(2)
+    expect(() =>
+      loadNetworks({ LOPLY_NETWORK_MODE: 'mainnet', LOPLY_NETWORKS: 'bsc', RPC_URLS_BSC: 'https://a.example,https://a.example' }),
+    ).toThrow('at least two independent providers')
+    expect(loadNetworks({ LOPLY_NETWORKS: 'bsc-testnet', RPC_URLS_BSC_TESTNET: 'https://a.example' })).toHaveLength(1)
   })
 
   test('rejects an unknown network', () => {
@@ -78,6 +96,7 @@ describe('validateNetwork', () => {
     chainId: 80002,
     testnet: true,
     finality: 'finalized_tag',
+    confirmQuorum: 1,
     rpcUrls: ['https://x.example'],
     mandates: null,
     startBlock: null,

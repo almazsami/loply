@@ -103,6 +103,14 @@ export const loplyMandatesEventsAbi = [
   },
   {
     type: 'event',
+    name: 'TreasuryProposed',
+    inputs: [
+      { name: 'newTreasury', type: 'address', indexed: true },
+      { name: 'eta', type: 'uint256', indexed: false },
+    ],
+  },
+  {
+    type: 'event',
     name: 'TreasuryChanged',
     inputs: [
       { name: 'previousTreasury', type: 'address', indexed: true },

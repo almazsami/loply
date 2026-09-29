@@ -1,8 +1,6 @@
 import { createPublicClient, fallback, getAddress, http, isAddress, type Address, type PublicClient } from 'viem'
 
 import {
-  type BlockRef,
-  type ChainEvent,
   ChainMismatchError,
   ChainUnavailableError,
   contractReasons,
@@ -13,16 +11,19 @@ import {
   type ChargeRequest,
   type MandateRef,
   type MandateState,
-  type Observed,
 } from '../adapter'
 import type { EvmNetwork, TokenSymbol } from '../networks'
-import { erc20TransferEventAbi, loplyMandatesEventsAbi, loplyMandatesReadAbi, mandateStatus } from './abi'
+import { loplyMandatesReadAbi, mandateStatus } from './abi'
+import { createEvmReader } from './evm-reader'
 
 const maxUint256 = 2n ** 256n - 1n
-/** Public nodes reject wide `eth_getLogs`; the service asks for at most 1000 blocks (spec §2). */
-const maxEventRange = 5_000n
 
-export function createEvmAdapter(network: EvmNetwork, client?: PublicClient): ChainAdapter {
+/**
+ * `client` serves the free reads (mandate state, previews). The confirmation reads go to every
+ * provider separately through `createEvmReader`; `witnesses` replaces those providers in tests.
+ */
+export function createEvmAdapter(network: EvmNetwork, client?: PublicClient, witnesses?: PublicClient[]): ChainAdapter {
+  const reader = createEvmReader(network, witnesses)
   const rpc =
     client ??
     createPublicClient({
@@ -84,188 +85,13 @@ export function createEvmAdapter(network: EvmNetwork, client?: PublicClient): Ch
     return null
   }
 
-  async function call<T>(what: string, fn: () => Promise<T>): Promise<T> {
-    await ensureChain()
-    try {
-      return await fn()
-    } catch (error) {
-      throw new ChainUnavailableError(`${network.id}: ${what} failed`, { cause: error })
-    }
-  }
-
-  function blockRef(block: { number: bigint | null; hash: string | null } | null, what: string): BlockRef {
-    // A node without the block (lagging behind a load balancer) must not look like "no events".
-    if (!block || block.number === null || !block.hash) {
-      throw new ChainUnavailableError(`${network.id}: node has no ${what} block`)
-    }
-    return { number: block.number, hash: block.hash }
-  }
-
-  async function events(from: bigint, to: bigint): Promise<Observed[]> {
-    if (network.mandates === null) throw new InvalidMandateRefError(`${network.id}: no mandates contract configured`)
-    if (from < 0n || to < from || to - from >= maxEventRange) {
-      throw new RangeError(`${network.id}: bad block range ${from}..${to}`)
-    }
-    const mandates = network.mandates
-    const tokens = Object.values(network.tokens).map((t) => t!.address)
-    const range = { fromBlock: from, toBlock: to }
-
-    const [contractLogs, transferLogs] = await call('eth_getLogs', () =>
-      Promise.all([
-        rpc.getLogs({ address: mandates, events: loplyMandatesEventsAbi, strict: true, ...range }),
-        network.treasuries.length === 0 || tokens.length === 0
-          ? Promise.resolve([])
-          : rpc.getLogs({
-              address: tokens,
-              event: erc20TransferEventAbi,
-              args: { to: [...network.treasuries] },
-              strict: true,
-              ...range,
-            }),
-      ]),
-    )
-
-    // Never trust the node's filtering: check every log is ours, in range and from one fork.
-    const hashAt = new Map<bigint, string>()
-    function position(log: {
-      address: string
-      blockNumber: bigint | null
-      blockHash: string | null
-      transactionHash: string | null
-      logIndex: number | null
-      removed: boolean
-    }, expected: readonly Address[]) {
-      const { blockNumber, blockHash, transactionHash, logIndex } = log
-      if (blockNumber === null || !blockHash || !transactionHash || logIndex === null || log.removed) {
-        throw new ChainUnavailableError(`${network.id}: node returned an incomplete log`)
-      }
-      if (!expected.includes(getAddress(log.address)) || blockNumber < from || blockNumber > to) {
-        throw new ChainUnavailableError(`${network.id}: node returned a log outside the filter`)
-      }
-      const known = hashAt.get(blockNumber)
-      if (known !== undefined && known !== blockHash) {
-        throw new ChainUnavailableError(`${network.id}: logs from two forks at block ${blockNumber}`)
-      }
-      hashAt.set(blockNumber, blockHash)
-      return { tx: transactionHash, logIndex, block: { number: blockNumber, hash: blockHash } }
-    }
-
-    type Positioned = { tx: string; logIndex: number; block: BlockRef; event: ChainEvent }
-    const out: Positioned[] = []
-    // Charges per transaction, to tell a mandate charge from a stray transfer to the treasury.
-    const charged = new Map<string, Map<string, number>>()
-    const chargeKey = (token: string, from: string, to: string, amount: bigint) =>
-      `${getAddress(token)}|${getAddress(from)}|${getAddress(to)}|${amount}`
-
-    for (const log of contractLogs) {
-      const pos = position(log, [mandates])
-      let event: ChainEvent
-      switch (log.eventName) {
-        case 'MandateCreated':
-          event = {
-            kind: 'mandate_created',
-            mandateId: log.args.mandateId,
-            payer: getAddress(log.args.payer),
-            token: getAddress(log.args.token),
-            price: log.args.price,
-            capPerPeriod: log.args.capPerPeriod,
-            period: log.args.period,
-            maxCycles: log.args.maxCycles,
-            expiry: log.args.expiry,
-            checkoutRef: log.args.checkoutRef,
-          }
-          break
-        case 'Charged': {
-          event = {
-            kind: 'charged',
-            mandateId: log.args.mandateId,
-            payer: getAddress(log.args.payer),
-            token: getAddress(log.args.token),
-            treasury: getAddress(log.args.treasury),
-            amount: log.args.amount,
-            cycle: log.args.cycle,
-            chargedInWindow: log.args.chargedInWindow,
-            chargeRef: log.args.chargeRef,
-          }
-          const perTx = charged.get(pos.tx) ?? new Map<string, number>()
-          const key = chargeKey(log.args.token, log.args.payer, log.args.treasury, log.args.amount)
-          perTx.set(key, (perTx.get(key) ?? 0) + 1)
-          charged.set(pos.tx, perTx)
-          break
-        }
-        case 'ChargeFailed':
-          event = {
-            kind: 'charge_failed',
-            mandateId: log.args.mandateId,
-            chargeRef: log.args.chargeRef,
-            reason: contractReasons[log.args.reason] ?? 'Unknown',
-          }
-          break
-        case 'MandateCancelled':
-          event = { kind: 'mandate_cancelled', mandateId: log.args.mandateId }
-          break
-        case 'CapUpdated':
-          event = { kind: 'cap_updated', mandateId: log.args.mandateId, oldCap: log.args.oldCap, newCap: log.args.newCap }
-          break
-        case 'TreasuryChanged':
-          event = {
-            kind: 'treasury_changed',
-            previousTreasury: getAddress(log.args.previousTreasury),
-            newTreasury: getAddress(log.args.newTreasury),
-          }
-          break
-      }
-      out.push({ ...pos, event })
-    }
-
-    for (const log of transferLogs) {
-      const pos = position(log, tokens)
-      const { from: sender, to: recipient, value } = log.args
-      const perTx = charged.get(pos.tx)
-      const key = chargeKey(log.address, sender, recipient, value)
-      const matches = perTx?.get(key) ?? 0
-      if (matches > 0) {
-        // The token movement of a charge we already have as `Charged`.
-        perTx!.set(key, matches - 1)
-        continue
-      }
-      out.push({
-        ...pos,
-        event: {
-          kind: 'treasury_inflow',
-          token: getAddress(log.address),
-          from: getAddress(sender),
-          to: getAddress(recipient),
-          amount: value,
-        },
-      })
-    }
-
-    out.sort((x, y) => (x.block.number === y.block.number ? x.logIndex - y.logIndex : x.block.number < y.block.number ? -1 : 1))
-    return out.map(({ tx, logIndex, block, event }) => ({
-      network: network.id,
-      eventId: `${tx}:${logIndex}`,
-      tx,
-      block,
-      event,
-    }))
-  }
-
   return {
     network: network.id,
 
-    async tip() {
-      const [latest, finalized] = await call('eth_getBlockByNumber', () =>
-        Promise.all([rpc.getBlock({ blockTag: 'latest' }), rpc.getBlock({ blockTag: 'finalized' })]),
-      )
-      return { latest: blockRef(latest, 'latest'), finalized: blockRef(finalized, 'finalized') }
-    },
-
-    async blockAt(number) {
-      return blockRef(await call('eth_getBlockByNumber', () => rpc.getBlock({ blockNumber: number })), `#${number}`)
-    },
-
-    events,
+    tip: reader.tip,
+    blockAt: reader.blockAt,
+    events: reader.events,
+    verify: reader.verify,
 
     async getMandate(ref) {
       const { contract, id } = parseRef(ref)

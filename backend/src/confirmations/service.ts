@@ -1,5 +1,6 @@
 import type { BlockRef, ChainAdapter, ChainEvent, Observed } from '../chains/adapter'
 import { ChainUnavailableError } from '../chains/adapter'
+import { UnknownTreasuryError } from '../chains/evm/evm-reader'
 import type { DbClient } from '../db'
 import { Prisma } from '../generated/prisma/client'
 
@@ -39,6 +40,8 @@ export type ConfirmationOptions = {
   /** Blocks per read, spec §2: public nodes fail on wide `eth_getLogs`. */
   maxRange?: bigint
   log?: (line: Record<string, unknown>) => void
+  /** Alert when the final cursor trails the head by more blocks than this (spec §5). */
+  lagAlertBlocks?: bigint
   /** Test-only: runs inside the database transaction just before it commits. */
   beforeCommit?: (phase: 'seen' | 'final') => Promise<void>
 }
@@ -48,6 +51,8 @@ class CursorMovedError extends Error {
 }
 
 type Tx = Prisma.TransactionClient
+/** Prisma's default of 5 s is too short for a busy range; a timeout only rolls back and retries. */
+const txOptions = { timeout: 30_000, maxWait: 10_000 }
 
 export function createConfirmationService(options: ConfirmationOptions) {
   const { prisma, adapter, startBlock } = options
@@ -125,7 +130,7 @@ export function createConfirmationService(options: ConfirmationOptions) {
       await moveCursor(tx, 'seen', seen, range.end)
       await options.beforeCommit?.('seen')
       return count
-    })
+    }, txOptions)
     return { from: range.from, to: range.to, inserted }
   }
 
@@ -143,14 +148,37 @@ export function createConfirmationService(options: ConfirmationOptions) {
       }
     }
 
+    // CLAUDE.md §4: every fact is confirmed by its transaction receipt before it becomes money.
+    for (const o of range.events) await adapter.verify(o)
+
+    // Seen earlier but absent from the final read. Either that fork is gone (the block hash at that
+    // height changed) or a node left the log out; only the first may mark the row reverted.
+    const missing = await prisma.chainEvent.findMany({
+      where: {
+        network,
+        status: 'seen',
+        blockNumber: { lte: range.to },
+        NOT: range.events.map((o) => ({ eventId: o.eventId, blockHash: o.block.hash })),
+      },
+      select: { id: true, eventId: true, blockNumber: true, blockHash: true },
+    })
+    for (const row of missing) {
+      if ((await adapter.blockAt(row.blockNumber)).hash === row.blockHash) {
+        throw new ChainUnavailableError(`${network}: block ${row.blockNumber} is canonical but its log is missing`)
+      }
+    }
+
     const result = await prisma.$transaction(async (tx) => {
       const now = new Date()
       let finalized = 0
       for (const o of range.events) {
         const key = { network, eventId: o.eventId, blockHash: o.block.hash }
+        // Every field is rewritten from the verified read: a `seen` row came from one unverified read
+        // and may carry what a bad node said (an inflated amount under the right event id).
+        const { network: _n, eventId: _e, blockHash: _b, ...verified } = row(o, 'final')
         const promoted = await tx.chainEvent.updateMany({
           where: { ...key, status: 'seen' },
-          data: { status: 'final', finalizedAt: now },
+          data: { ...verified, finalizedAt: now },
         })
         if (promoted.count === 0) {
           // Not seen before (the first read missed it, or it was mined and finalized between runs).
@@ -166,21 +194,13 @@ export function createConfirmationService(options: ConfirmationOptions) {
         }
         finalized += 1
       }
-      // Seen here earlier but absent from the final chain: that fork is gone, and so is the payment.
-      const orphans = await tx.chainEvent.findMany({
-        where: {
-          network,
-          status: 'seen',
-          blockNumber: { lte: range.to },
-          NOT: range.events.map((o) => ({ eventId: o.eventId, blockHash: o.block.hash })),
-        },
-        select: { id: true, eventId: true, blockNumber: true },
-      })
+      const orphans = missing
       if (orphans.length > 0) {
-        await tx.chainEvent.updateMany({
-          where: { id: { in: orphans.map((r) => r.id) } },
+        const reverted = await tx.chainEvent.updateMany({
+          where: { id: { in: orphans.map((r) => r.id) }, status: 'seen' },
           data: { status: 'reverted_by_reorg', revertedAt: now },
         })
+        if (reverted.count !== orphans.length) throw new CursorMovedError(`${network}: rows changed under us`)
         await tx.chainIncident.create({
           data: {
             network,
@@ -195,9 +215,18 @@ export function createConfirmationService(options: ConfirmationOptions) {
         where: { network, kind: 'seen', blockNumber: { lt: range.end.number } },
         data: { blockNumber: range.end.number, blockHash: range.end.hash },
       })
+      // Treasury moves are rare and must be seen by a person: a proposal has a 48 h timelock for that.
+      for (const o of range.events) {
+        if (o.event.kind === 'treasury_proposed' || o.event.kind === 'treasury_changed') {
+          await tx.chainIncident.create({ data: { network, kind: o.event.kind, details: json({ eventId: o.eventId, block: o.block.number }) } })
+        }
+      }
       await options.beforeCommit?.('final')
       return { finalized, reverted: orphans.length }
-    })
+    }, txOptions)
+    for (const o of range.events) {
+      if (o.event.kind === 'treasury_proposed') log({ level: 'alert', event: 'treasury_proposed', block: o.block.number })
+    }
     if (result.reverted > 0) log({ level: 'alert', event: 'reorg_reverted', count: result.reverted, upTo: range.to })
     return { from: range.from, to: range.to, ...result }
   }
@@ -214,8 +243,9 @@ export function createConfirmationService(options: ConfirmationOptions) {
 
     // The chain's own finality must never go backwards, and a block we treated as final must stay.
     // (The starting cursor is not a finality observation: right after a deploy it may be ahead.)
-    if (final.number >= startBlock && tip.finalized.number < final.number) {
-      return halt('finality_regressed', { cursor: final.number, finalized: tip.finalized.number })
+    // Only when every provider says so: one lagging replica must not stop a network.
+    if (final.number >= startBlock && tip.finalizedHighest < final.number) {
+      return halt('finality_regressed', { cursor: final.number, finalized: tip.finalizedHighest })
     }
     if (!(await isCanonical(final, tip.latest))) {
       return halt('final_reorg', { block: final.number, expected: final.hash })
@@ -237,12 +267,22 @@ export function createConfirmationService(options: ConfirmationOptions) {
       seen = final
     }
 
-    const seenResult = await seenPass(seen, tip.latest)
-    const finalResult = await finalPass(final, tip.finalized)
+    let seenResult, finalResult
+    try {
+      seenResult = await seenPass(seen, tip.latest)
+      // A provider lagging behind our final cursor: wait for it, do not finalize meanwhile.
+      finalResult = tip.finalized.number < final.number ? null : await finalPass(final, tip.finalized)
+    } catch (error) {
+      if (error instanceof UnknownTreasuryError) return halt('unknown_treasury', { message: error.message })
+      throw error
+    }
     const finalAt = finalResult ? finalResult.to : final.number
     const seenAt = seenResult ? seenResult.to : seen.number
     const caughtUp = seenAt >= tip.latest.number && finalAt >= tip.finalized.number
-    return { halted: null, seen: seenResult, final: finalResult, reorg, caughtUp, lag: tip.latest.number - finalAt }
+    const lag = tip.latest.number - finalAt
+    // Caught up yet far from the head: the network's finality (or our view of it) has stalled.
+    if (caughtUp && lag > (options.lagAlertBlocks ?? 5_000n)) log({ level: 'alert', event: 'finality_stalled', lag })
+    return { halted: null, seen: seenResult, final: finalResult, reorg, caughtUp, lag }
   }
 
   /**

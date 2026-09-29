@@ -1,6 +1,8 @@
 import { afterAll, beforeAll, expect, test } from 'bun:test'
 
-import type { ChainEvent, Observed } from '../adapter'
+import { createPublicClient, custom, http, type PublicClient } from 'viem'
+
+import { ChainMismatchError, type ChainEvent, type Observed } from '../adapter'
 import { deployFixture, ONE, PRICE, type Fixture } from './anvil-fixture'
 import { createEvmAdapter } from './evm-adapter'
 
@@ -79,7 +81,7 @@ test('a batch reports each charge and each refusal, and no inflow for its own tr
 
 test('a range the node cannot serve is an error, never an empty answer', async () => {
   const broken = createEvmAdapter({ ...f.network, rpcUrls: ['http://127.0.0.1:1'] })
-  await expect(broken.events(1n, 2n)).rejects.toThrow('no RPC answered')
+  await expect(broken.events(1n, 2n)).rejects.toThrow('0 of 1 providers answered')
   await expect(adapter().events(5n, 4n)).rejects.toThrow(RangeError)
 })
 
@@ -88,3 +90,31 @@ test('tip reports the finalized block behind the head', async () => {
   expect(tip.finalized.number).toBeLessThan(tip.latest.number)
   expect((await adapter().blockAt(tip.finalized.number)).hash).toBe(tip.finalized.hash)
 })
+
+test('every provider is checked for the chain id, not only the first to answer', async () => {
+  const good = createPublicClient({ transport: http(f.node.url) }) as PublicClient
+  const otherChain = createPublicClient({
+    transport: custom({ request: async (args) => (args.method === 'eth_chainId' ? '0x61' : good.request(args as never)) }),
+  }) as PublicClient
+  const adapter2 = createEvmAdapter(f.network, undefined, [good, otherChain])
+  await expect(adapter2.events(f.network.startBlock!, await head())).rejects.toThrow(ChainMismatchError)
+})
+
+test('a provider whose finalized answer is newer than its head is read as having that head', async () => {
+  const real = createPublicClient({ transport: http(f.node.url) }) as PublicClient
+  const replicas = createPublicClient({
+    transport: custom({
+      request: async (args) => {
+        // `latest` served by a replica three blocks behind.
+        if (args.method === 'eth_getBlockByNumber' && (args.params as unknown[])[0] === 'latest') {
+          const n = (await real.getBlockNumber({ cacheTime: 0 })) - 3n
+          return real.request({ method: 'eth_getBlockByNumber', params: [`0x${n.toString(16)}`, false] } as never)
+        }
+        return real.request(args as never)
+      },
+    }),
+  }) as PublicClient
+  const tip = await createEvmAdapter(f.network, undefined, [replicas]).tip()
+  expect(tip.finalized.number).toBeLessThanOrEqual(tip.latest.number)
+})
+

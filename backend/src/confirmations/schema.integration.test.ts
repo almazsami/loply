@@ -49,6 +49,13 @@ test('a final event cannot be changed or deleted', async () => {
   await expect(run(prisma.chainEvent.delete({ where: { id: row.id } }))).rejects.toThrow(/is final/)
 })
 
+test('a row that is not final can be deleted; the table cannot be truncated', async () => {
+  const row = await prisma.chainEvent.create({ data: { ...base, blockHash: '0xdel', status: 'seen' } })
+  await prisma.chainEvent.delete({ where: { id: row.id } })
+  expect(await prisma.chainEvent.count({ where: { id: row.id } })).toBe(0)
+  await expect(run(prisma.$executeRawUnsafe('TRUNCATE chain_event'))).rejects.toThrow(/cannot be truncated/)
+})
+
 // numeric(78,0) silently rounds a fraction ('1.5' becomes 2), so fractions are stopped earlier:
 // amounts are written only from bigint (`toDbUnits`).
 test('amounts are non-negative and statuses are known', async () => {

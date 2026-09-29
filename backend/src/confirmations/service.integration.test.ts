@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, beforeEach, expect, test } from 'bun:test'
 
-import type { Hex } from 'viem'
+import { createPublicClient, custom, http, type Hex, type PublicClient } from 'viem'
 
 import { ChainUnavailableError, type ChainAdapter } from '../chains/adapter'
 import { deployFixture, ONE, PRICE, type Fixture } from '../chains/evm/anvil-fixture'
@@ -206,7 +206,8 @@ test('5d. finality going backwards halts the network', async () => {
     ...real,
     tip: async () => {
       const tip = await real.tip()
-      return { ...tip, finalized: await real.blockAt(startBlock - 1n) }
+      const back = await real.blockAt(startBlock - 1n)
+      return { ...tip, finalized: back, finalizedHighest: back.number }
     },
   }
   expect(await service({ adapter: lying }).runOnce()).toEqual({ halted: 'finality_regressed' })
@@ -268,6 +269,102 @@ test('catching up stops when asked to', async () => {
   let runs = 0
   const reports = await service({ maxRange: 1n }).catchUp(100, () => ++runs > 3)
   expect(reports).toHaveLength(3)
+})
+
+// Security review of 29.09.2026 (docs/research/security-review-stage-3.md), findings 1-4.
+
+const direct = () => createPublicClient({ transport: http(f.node.url) }) as PublicClient
+/** A provider on the same node whose answers `override` may replace (undefined = the real answer). */
+function provider(override: (args: { method: string; params?: unknown }, real: PublicClient) => Promise<unknown> | undefined) {
+  const real = direct()
+  return createPublicClient({
+    transport: custom({ request: async (args) => (await override(args, real)) ?? real.request(args as never) }),
+  }) as PublicClient
+}
+const withProviders = (witnesses: PublicClient[], network = f.network) =>
+  service({ adapter: createEvmAdapter(network, undefined, witnesses) })
+
+test('R1. a second provider that invents a charge stops finalization instead of paying', async () => {
+  await f.node.send(f.charge(mandateId, PRICE, f.ref(201)))
+  await finalize()
+  const liar = provider(async (args, real) => {
+    if (args.method !== 'eth_getLogs') return undefined
+    const logs = (await real.request(args as never)) as { logIndex: Hex }[]
+    return logs.length ? [...logs, { ...logs[0], logIndex: '0x63' }] : logs
+  })
+  await expect(withProviders([direct(), liar]).catchUp()).rejects.toThrow('providers disagree')
+  expect(await finalCharges()).toHaveLength(0)
+})
+
+test('R1. with one of two providers down, nothing is finalized on the word of the other', async () => {
+  await f.node.send(f.charge(mandateId, PRICE, f.ref(206)))
+  await finalize()
+  const down = createPublicClient({ transport: http('http://127.0.0.1:1', { retryCount: 0 }) }) as PublicClient
+  // Mainnet rule: two providers must answer.
+  await expect(withProviders([direct(), down], { ...f.network, confirmQuorum: 2 }).catchUp()).rejects.toThrow(
+    '1 of 2 providers answered',
+  )
+  expect(await rows()).toHaveLength(0)
+})
+
+test('R1. a single provider that inflates an amount is caught by the receipt', async () => {
+  await f.node.send(f.charge(mandateId, PRICE, f.ref(202)))
+  await finalize()
+  const price = PRICE.toString(16).padStart(64, '0')
+  const inflated = (PRICE * 1000n).toString(16).padStart(64, '0')
+  const liar = provider(async (args, real) => {
+    if (args.method !== 'eth_getLogs') return undefined
+    const logs = (await real.request(args as never)) as { data: string }[]
+    return logs.map((l) => ({ ...l, data: l.data.replace(price, inflated) }))
+  })
+  await expect(withProviders([liar]).catchUp()).rejects.toThrow('receipt log differs')
+  expect(await finalCharges()).toHaveLength(0)
+  await service().catchUp()
+  expect((await finalCharges()).map((r) => BigInt(String(r.amount)))).toEqual([PRICE])
+})
+
+test('R2. a log a provider left out does not mark a real payment as reorged', async () => {
+  await f.node.send(f.charge(mandateId, PRICE, f.ref(203)))
+  await service().catchUp() // seen
+  await finalize()
+  const forgetful = provider(async (args) => (args.method === 'eth_getLogs' ? [] : undefined))
+  await expect(withProviders([forgetful]).catchUp()).rejects.toThrow('log is missing')
+  expect((await rows()).map((r) => r.status)).toEqual(['seen'])
+  await service().catchUp()
+  expect(await finalCharges()).toHaveLength(1)
+})
+
+test('R4. one provider lagging on finality waits instead of halting the network', async () => {
+  await f.node.send(f.charge(mandateId, PRICE, f.ref(204)))
+  await finalize()
+  await service().catchUp()
+  const lagging = provider(async (args, real) =>
+    args.method === 'eth_getBlockByNumber' && (args.params as unknown[])[0] === 'finalized'
+      ? real.request({ method: 'eth_getBlockByNumber', params: [`0x${(startBlock - 1n).toString(16)}`, false] } as never)
+      : undefined,
+  )
+  await f.node.testClient.mine({ blocks: 2 })
+  const [report] = await withProviders([direct(), lagging]).catchUp()
+  expect(report).toMatchObject({ halted: null, final: null })
+  expect(await prisma.chainHalt.count({ where: { network: f.network.id } })).toBe(0)
+})
+
+test('R3. a charge paid to a treasury we do not know halts the network', async () => {
+  await f.node.send(f.charge(mandateId, PRICE, f.ref(205)))
+  await finalize()
+  const elsewhere = { ...f.network, treasuries: [f.accounts.guardian.address] }
+  expect(await withProviders([direct()], elsewhere).runOnce()).toEqual({ halted: 'unknown_treasury' })
+  expect(await finalCharges()).toHaveLength(0)
+})
+
+test('R3. a treasury change proposal is recorded as an incident', async () => {
+  await f.node.send(f.onMandates('admin', 'proposeTreasury', [f.accounts.guardian.address]))
+  await f.node.send(f.onMandates('admin', 'cancelTreasuryProposal', []))
+  await finalize()
+  await service().catchUp()
+  const incidents = await prisma.chainIncident.findMany({ where: { network: f.network.id } })
+  expect(incidents.map((i) => i.kind)).toContain('treasury_proposed')
+  expect((await rows()).map((r) => [r.kind, r.status])).toEqual([['treasury_proposed', 'final']])
 })
 
 /** Same cleanup as beforeEach, keeping the start block. */

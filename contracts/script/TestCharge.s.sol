@@ -28,6 +28,18 @@ contract TestCharge is Script {
         );
     }
 
+    /// Test coins for the payer's gas, from the deployer. Replaces a `cast send --private-key`, which
+    /// put the key on the command line.
+    function runFundPayer() external {
+        fund(vm.envUint("DEPLOYER_PRIVATE_KEY"), vm.envAddress("PAYER_ADDRESS"), vm.envUint("FUND_WEI"));
+    }
+
+    function fund(uint256 funderKey, address to, uint256 amount) public {
+        TestnetGuard.check();
+        vm.broadcast(funderKey);
+        payable(to).transfer(amount);
+    }
+
     /// Free check first (CLAUDE.md §4): a charge that would fail is never sent.
     function charge(uint256 keeperKey, LoplyMandates mandates, uint256 id, uint256 amount, bytes32 chargeRef) public {
         TestnetGuard.check();
