@@ -250,6 +250,26 @@ test('7. a transfer to the treasury outside a mandate is unattributed and is not
   expect(await finalCharges()).toHaveLength(0)
 })
 
+test('catching up ends on a live chain that never stops producing blocks', async () => {
+  const real = createEvmAdapter(f.network)
+  const busy: ChainAdapter = {
+    ...real,
+    tip: async () => {
+      await f.node.testClient.mine({ blocks: 1 }) // a new block every time anyone looks
+      return real.tip()
+    },
+  }
+  const reports = await service({ adapter: busy }).catchUp(50)
+  expect(reports.length).toBeLessThan(5)
+})
+
+test('catching up stops when asked to', async () => {
+  await f.node.testClient.mine({ blocks: 20 })
+  let runs = 0
+  const reports = await service({ maxRange: 1n }).catchUp(100, () => ++runs > 3)
+  expect(reports).toHaveLength(3)
+})
+
 /** Same cleanup as beforeEach, keeping the start block. */
 async function beforeEachAgain() {
   const network = f.network.id

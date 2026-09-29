@@ -25,6 +25,8 @@ export type ConfirmationReport =
       seen: { from: bigint; to: bigint; inserted: number } | null
       final: { from: bigint; to: bigint; finalized: number; reverted: number } | null
       reorg: boolean
+      /** Both cursors reached the tip this run saw. A live chain always has a newer block. */
+      caughtUp: boolean
       /** Blocks between the final cursor and the chain head; alert when this keeps growing. */
       lag: bigint
     }
@@ -238,16 +240,22 @@ export function createConfirmationService(options: ConfirmationOptions) {
     const seenResult = await seenPass(seen, tip.latest)
     const finalResult = await finalPass(final, tip.finalized)
     const finalAt = finalResult ? finalResult.to : final.number
-    return { halted: null, seen: seenResult, final: finalResult, reorg, lag: tip.latest.number - finalAt }
+    const seenAt = seenResult ? seenResult.to : seen.number
+    const caughtUp = seenAt >= tip.latest.number && finalAt >= tip.finalized.number
+    return { halted: null, seen: seenResult, final: finalResult, reorg, caughtUp, lag: tip.latest.number - finalAt }
   }
 
-  /** Runs until both cursors reach the tip, or `maxRuns` ranges were processed. */
-  async function catchUp(maxRuns = 100) {
+  /**
+   * Runs until both cursors reach the tip seen by the latest run, `maxRuns` ranges were processed, or
+   * `shouldStop` (checked between ranges, e.g. on SIGTERM) says so. Stopping between ranges is safe:
+   * every range is committed or rolled back as a whole.
+   */
+  async function catchUp(maxRuns = 100, shouldStop: () => boolean = () => false) {
     const reports: ConfirmationReport[] = []
-    for (let i = 0; i < maxRuns; i += 1) {
+    for (let i = 0; i < maxRuns && !shouldStop(); i += 1) {
       const report = await runOnce()
       reports.push(report)
-      if (report.halted !== null || (report.seen === null && report.final === null)) break
+      if (report.halted !== null || report.caughtUp) break
     }
     return reports
   }
