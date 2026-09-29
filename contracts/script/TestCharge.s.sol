@@ -1,0 +1,45 @@
+// SPDX-License-Identifier: UNLICENSED
+pragma solidity 0.8.37;
+
+import {Script, console} from "forge-std/Script.sol";
+import {LoplyMandates} from "../src/LoplyMandates.sol";
+import {TestUSD} from "./testnet/TestUSD.sol";
+import {TestnetGuard} from "./testnet/TestnetGuard.sol";
+
+/// @notice Stage 3 testnet events: a keeper charge, and a stray transfer to the treasury that the
+///         confirmation service must mark `unattributed`. Testnets only.
+contract TestCharge is Script {
+    error ChargeWouldFail(LoplyMandates.Reason reason);
+
+    function run() external {
+        LoplyMandates mandates = LoplyMandates(vm.envAddress("MANDATES_ADDRESS"));
+        uint256 id = vm.envUint("MANDATE_ID");
+        uint256 amount = vm.envUint("AMOUNT");
+        charge(vm.envUint("KEEPER_PRIVATE_KEY"), mandates, id, amount, keccak256(abi.encode("loply-stage-3", block.timestamp)));
+        console.log("charged mandate", id, "amount", amount);
+    }
+
+    function runStray() external {
+        stray(
+            vm.envUint("PAYER_PRIVATE_KEY"),
+            TestUSD(vm.envAddress("TOKEN_ADDRESS")),
+            vm.envAddress("TREASURY_ADDRESS"),
+            vm.envUint("AMOUNT")
+        );
+    }
+
+    /// Free check first (CLAUDE.md §4): a charge that would fail is never sent.
+    function charge(uint256 keeperKey, LoplyMandates mandates, uint256 id, uint256 amount, bytes32 chargeRef) public {
+        TestnetGuard.check();
+        (bool ok, LoplyMandates.Reason reason) = mandates.previewCharge(id, amount);
+        if (!ok) revert ChargeWouldFail(reason);
+        vm.broadcast(keeperKey);
+        mandates.charge(id, amount, chargeRef);
+    }
+
+    function stray(uint256 payerKey, TestUSD token, address treasury, uint256 amount) public {
+        TestnetGuard.check();
+        vm.broadcast(payerKey);
+        token.transfer(treasury, amount);
+    }
+}

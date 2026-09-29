@@ -2,6 +2,8 @@
 # Testnet operations for stage 2a. Usage:
 #   script/testnet.sh <bsc-testnet|polygon-amoy|anvil> deploy    # deploy LoplyMandates + test token
 #   script/testnet.sh <bsc-testnet|polygon-amoy|anvil> mandate   # create a test mandate as the payer
+#   script/testnet.sh <network> charge <mandate id> <amount units> # keeper charges a mandate (stage 3)
+#   script/testnet.sh <network> stray <amount units>               # payer sends tokens straight to the treasury
 #
 # Keys are read from $LOPLY_TESTNET_ENV (default ~/.loply/testnet.env), never from the repo, and are
 # never printed. Every broadcast is preceded by a free simulation against the live chain.
@@ -15,7 +17,7 @@ case "$network" in
   # is near zero: pinning the tip at the network minimum makes a deploy ~2x cheaper in faucet POL.
   polygon-amoy) chain_id=80002; rpc="${RPC_URL:-https://polygon-amoy-bor-rpc.publicnode.com}"; explorer="https://amoy.polygonscan.com"; payer_gas="0.01ether"; gas_args=(--with-gas-price 26gwei --priority-gas-price 25gwei) ;;
   anvil)        chain_id=31337; rpc="${RPC_URL:-http://127.0.0.1:8545}"; explorer=""; payer_gas="0.05ether"; gas_args=() ;;
-  *) echo "usage: $0 <bsc-testnet|polygon-amoy|anvil> <deploy|mandate>" >&2; exit 2 ;;
+  *) echo "usage: $0 <bsc-testnet|polygon-amoy|anvil> <deploy|mandate|charge|stray>" >&2; exit 2 ;;
 esac
 
 env_file="${LOPLY_TESTNET_ENV:-$HOME/.loply/testnet.env}"
@@ -68,5 +70,24 @@ case "$action" in
     id=$(cast call "$MANDATES_ADDRESS" 'mandateCount()(uint256)' --rpc-url "$rpc")
     echo "Mandate created. Backend reference:"; echo "  $network:$MANDATES_ADDRESS:$id"; link "$MANDATES_ADDRESS"
     ;;
-  *) echo "usage: $0 <bsc-testnet|polygon-amoy|anvil> <deploy|mandate>" >&2; exit 2 ;;
+  charge|stray)
+    [[ -r "$deployment" ]] || { echo "$deployment not found; run deploy first." >&2; exit 1; }
+    export MANDATES_ADDRESS=$(jq -r .mandates "$deployment") TOKEN_ADDRESS=$(jq -r .token "$deployment") TREASURY_ADDRESS=$(jq -r .treasury "$deployment")
+    if [[ "$action" == charge ]]; then
+      export MANDATE_ID="${3:?mandate id}" AMOUNT="${4:?amount in minimal units}"; sig="run()"; who=$KEEPER_ADDRESS
+    else
+      export AMOUNT="${3:?amount in minimal units}"; sig="runStray()"; who=$PAYER_ADDRESS
+    fi
+    [[ "$AMOUNT" =~ ^[1-9][0-9]*$ ]] || { echo "Amount must be a positive integer in minimal units" >&2; exit 1; }
+    echo "Sender balance: $(cast balance "$who" --ether --rpc-url "$rpc")"
+    echo "Simulating..."
+    forge script script/TestCharge.s.sol --sig "$sig" --rpc-url "$rpc" --quiet
+    echo "Broadcasting..."
+    # x2 gas: the contract reverts with OutOfGas() when too little gas is left for the transfer
+    # (anti-griefing, spec §5), and forge's estimate lands just under that reserve (seen 2026-09-29).
+    forge script script/TestCharge.s.sol --sig "$sig" --rpc-url "$rpc" --broadcast --slow --quiet --gas-estimate-multiplier 200 ${gas_args[@]+"${gas_args[@]}"}
+    tx=$(jq -r '.transactions[-1].hash' "broadcast/TestCharge.s.sol/$chain_id/${sig%()}-latest.json" 2>/dev/null || true)
+    echo "Sent: $tx"; [[ -n "$explorer" && -n "$tx" ]] && echo "  $explorer/tx/$tx" || true
+    ;;
+  *) echo "usage: $0 <bsc-testnet|polygon-amoy|anvil> <deploy|mandate|charge|stray>" >&2; exit 2 ;;
 esac
