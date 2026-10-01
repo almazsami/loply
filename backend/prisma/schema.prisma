@@ -69,8 +69,62 @@ model ChainEvent {
   seenAt      DateTime  @default(now()) @map("seen_at")
   finalizedAt DateTime? @map("finalized_at")
   revertedAt  DateTime? @map("reverted_at")
+  ledger      LedgerTransaction?
 
   @@unique([network, eventId, blockHash])
   @@index([network, status, blockNumber])
   @@map("chain_event")
+}
+
+// ---------------------------------------------------------------------------------------------
+// Ledger (docs/specs/ledger-and-aml-spec.md). Double entry, insert only. A balance is the sum of
+// an account's entries, never a stored number. Guards live in the database (migration
+// `ledger`): no update/delete/truncate, every transaction balanced, no account below zero.
+// ---------------------------------------------------------------------------------------------
+
+/// An account belongs to one asset (`network:TOKEN`, spec §2). `normalSide` is the side it grows
+/// on: D for assets, C for liabilities and revenue. Its balance on that side may not go negative.
+model LedgerAccount {
+  id         BigInt        @id @default(autoincrement())
+  code       String        @unique
+  asset      String
+  normalSide String        @map("normal_side") // D | C
+  merchantId String?       @map("merchant_id")
+  createdAt  DateTime      @default(now()) @map("created_at")
+  entries    LedgerEntry[]
+
+  @@map("ledger_account")
+}
+
+/// One business event. Every entry has the transaction's asset; debits equal credits.
+model LedgerTransaction {
+  id             BigInt        @id @default(autoincrement())
+  idempotencyKey String        @unique @map("idempotency_key")
+  kind           String
+  asset          String
+  /// Only `chain_event` rows with status `final` (spec §3.1).
+  chainEventId   BigInt?       @unique @map("chain_event_id")
+  details        Json
+  createdAt      DateTime      @default(now()) @map("created_at")
+  /// Database transaction that opened it; only it may add entries (migration `ledger`).
+  createdTxid    BigInt        @default(dbgenerated("txid_current()")) @map("created_txid")
+  chainEvent     ChainEvent?   @relation(fields: [chainEventId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  entries        LedgerEntry[]
+
+  @@map("ledger_transaction")
+}
+
+model LedgerEntry {
+  id            BigInt            @id @default(autoincrement())
+  transactionId BigInt            @map("transaction_id")
+  accountId     BigInt            @map("account_id")
+  side          String // D | C
+  /// Minimal token units, integer, > 0.
+  amount        Decimal           @db.Decimal(78, 0)
+  transaction   LedgerTransaction @relation(fields: [transactionId], references: [id])
+  account       LedgerAccount     @relation(fields: [accountId], references: [id])
+
+  @@index([accountId])
+  @@index([transactionId])
+  @@map("ledger_entry")
 }
