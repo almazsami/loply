@@ -93,9 +93,11 @@ test('an outflow to our payout address in a different amount halts the network',
   await outflow(3_000_000n)
   expect(await ledger.postFinalEvents(id)).toMatchObject({ halted: true, posted: 0, suspense: 1 })
   expect((await prisma.chainHalt.findUniqueOrThrow({ where: { network: id } })).reason).toBe('unexplained_outflow')
-  expect(await balance(accounts.unexplainedOutflow(asset))).toBe(3_000_000n)
+  // The money reached our own payout address: booked there, so reconciliation still matches the
+  // chain; the alarm is about who signed it.
+  expect(await balance(accounts.payout(asset))).toBe(3_000_000n)
+  expect(await balance(accounts.unexplainedOutflow(asset))).toBe(0n)
   expect(await balance(accounts.incoming(asset))).toBe(1_120_000n)
-  expect(await balance(accounts.payout(asset))).toBe(0n)
   const incident = await prisma.ledgerIncident.findFirstOrThrow({ where: { network: id, kind: 'unexplained_outflow' } })
   expect((incident.details as { reason: string }).reason).toBe('no_matching_sweep')
 })
@@ -108,6 +110,8 @@ test('an outflow anywhere but our payout address halts the network even if the a
   expect(await ledger.postFinalEvents(id)).toMatchObject({ halted: true, posted: 0 })
   const incident = await prisma.ledgerIncident.findFirstOrThrow({ where: { network: id, kind: 'unexplained_outflow' } })
   expect((incident.details as { reason: string }).reason).toBe('not_our_payout_address')
+  expect(await ledger.balance(accounts.unexplainedOutflow(`${id}:USDT`).code)).toBe(4_000_000n)
+  expect(await ledger.balance(accounts.payout(`${id}:USDT`).code)).toBe(0n)
 })
 
 test('a cancelled plan explains nothing', async () => {

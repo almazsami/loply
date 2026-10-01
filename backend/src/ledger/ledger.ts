@@ -233,7 +233,9 @@ export function createLedger(options: LedgerOptions) {
       return 'posted'
     }
     // Book what left, from the free treasury money first, then from quarantine, so the ledger keeps
-    // matching the chain while a person investigates.
+    // matching the chain while a person investigates. Money that reached our own payout address is
+    // still ours and booked there; only who signed it is unexplained.
+    const destination = ours ? accounts.payout(asset) : accounts.unexplainedOutflow(asset)
     const incoming = accounts.incoming(asset)
     const quarantine = accounts.quarantine(asset)
     const have = await lockBalances(tx, [incoming, quarantine])
@@ -241,7 +243,7 @@ export function createLedger(options: LedgerOptions) {
     const fromQuarantine = amount - fromIncoming
     const details = { reason: ours ? 'no_matching_sweep' : 'not_our_payout_address', chainEventId: e.id.toString(), txHash: e.txHash }
     if (fromQuarantine <= have.get(quarantine.code)!) {
-      const lines: Line[] = [{ account: accounts.unexplainedOutflow(asset), side: 'D', amount }]
+      const lines: Line[] = [{ account: destination, side: 'D', amount }]
       if (fromIncoming > 0n) lines.push({ account: incoming, side: 'C', amount: fromIncoming })
       if (fromQuarantine > 0n) lines.push({ account: quarantine, side: 'C', amount: fromQuarantine })
       await writePosting(tx, { idempotencyKey: `chain_event:${e.id}`, kind: 'unexplained_outflow', asset, chainEventId: e.id, details, lines })
