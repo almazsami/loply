@@ -5,18 +5,21 @@ import {Test} from "forge-std/Test.sol";
 import {LoplyMandates} from "../src/LoplyMandates.sol";
 import {DeployTestnet} from "../script/DeployTestnet.s.sol";
 import {CreateTestMandate} from "../script/CreateTestMandate.s.sol";
+import {TestCharge} from "../script/TestCharge.s.sol";
 import {TestUSD} from "../script/testnet/TestUSD.sol";
 import {TestnetGuard} from "../script/testnet/TestnetGuard.sol";
 
 contract TestnetScriptsTest is Test {
     uint256 internal deployerKey = 0xA11CE;
     uint256 internal payerKey = 0xB0B;
-    address internal keeper = makeAddr("keeper");
+    address internal keeper = vm.addr(0xC0DE);
     address internal guardian = makeAddr("guardian");
     address internal treasury = makeAddr("treasury");
 
     DeployTestnet internal deployScript = new DeployTestnet();
     CreateTestMandate internal mandateScript = new CreateTestMandate();
+    TestCharge internal chargeScript = new TestCharge();
+    uint256 internal keeperKey = 0xC0DE;
 
     function _deploy() internal returns (LoplyMandates, TestUSD) {
         return deployScript.deploy(deployerKey, keeper, guardian, treasury);
@@ -69,5 +72,44 @@ contract TestnetScriptsTest is Test {
         vm.chainId(56);
         vm.expectRevert(abi.encodeWithSelector(TestnetGuard.NotATestnet.selector, 56));
         mandateScript.create(payerKey, mandates, token);
+    }
+
+    function test_charge_movesMoneyToTreasury() public {
+        vm.chainId(97);
+        (LoplyMandates mandates, TestUSD token) = _deploy();
+        uint256 id = mandateScript.create(payerKey, mandates, token);
+        chargeScript.charge(keeperKey, mandates, id, 4e6, "ref");
+        assertEq(token.balanceOf(treasury), 4e6);
+    }
+
+    function test_charge_refusesWhatPreviewRejects() public {
+        vm.chainId(97);
+        (LoplyMandates mandates, TestUSD token) = _deploy();
+        uint256 id = mandateScript.create(payerKey, mandates, token);
+        vm.expectRevert(abi.encodeWithSelector(TestCharge.ChargeWouldFail.selector, LoplyMandates.Reason.AmountAboveCap));
+        chargeScript.charge(keeperKey, mandates, id, 9e6, "ref");
+    }
+
+    function test_charge_refusesMainnet() public {
+        vm.chainId(97);
+        (LoplyMandates mandates, TestUSD token) = _deploy();
+        uint256 id = mandateScript.create(payerKey, mandates, token);
+        vm.chainId(137);
+        vm.expectRevert(abi.encodeWithSelector(TestnetGuard.NotATestnet.selector, 137));
+        chargeScript.charge(keeperKey, mandates, id, 4e6, "ref");
+    }
+
+    function test_stray_refusesMainnet() public {
+        vm.chainId(97);
+        (, TestUSD token) = _deploy();
+        vm.chainId(56);
+        vm.expectRevert(abi.encodeWithSelector(TestnetGuard.NotATestnet.selector, 56));
+        chargeScript.stray(payerKey, token, treasury, 1e6);
+    }
+
+    function test_fund_refusesMainnet() public {
+        vm.chainId(56);
+        vm.expectRevert(abi.encodeWithSelector(TestnetGuard.NotATestnet.selector, 56));
+        chargeScript.fund(deployerKey, makeAddr("payer"), 1 ether);
     }
 }

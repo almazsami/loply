@@ -34,8 +34,13 @@ const mandate: MandateState = {
 
 function appWith(adapter: Partial<ChainAdapter>, exposeInternal = true) {
   const calls: string[] = []
+  const unused = () => Promise.reject(new Error('not used by the HTTP layer'))
   const full: ChainAdapter = {
     network: 'bsc-testnet',
+    tip: unused,
+    blockAt: unused,
+    events: unused,
+    verify: unused,
     getMandate: async (r) => {
       calls.push('getMandate')
       return adapter.getMandate ? adapter.getMandate(r) : mandate

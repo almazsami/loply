@@ -14,10 +14,16 @@ import {
 } from '../adapter'
 import type { EvmNetwork, TokenSymbol } from '../networks'
 import { loplyMandatesReadAbi, mandateStatus } from './abi'
+import { createEvmReader } from './evm-reader'
 
 const maxUint256 = 2n ** 256n - 1n
 
-export function createEvmAdapter(network: EvmNetwork, client?: PublicClient): ChainAdapter {
+/**
+ * `client` serves the free reads (mandate state, previews). The confirmation reads go to every
+ * provider separately through `createEvmReader`; `witnesses` replaces those providers in tests.
+ */
+export function createEvmAdapter(network: EvmNetwork, client?: PublicClient, witnesses?: PublicClient[]): ChainAdapter {
+  const reader = createEvmReader(network, witnesses)
   const rpc =
     client ??
     createPublicClient({
@@ -81,6 +87,11 @@ export function createEvmAdapter(network: EvmNetwork, client?: PublicClient): Ch
 
   return {
     network: network.id,
+
+    tip: reader.tip,
+    blockAt: reader.blockAt,
+    events: reader.events,
+    verify: reader.verify,
 
     async getMandate(ref) {
       const { contract, id } = parseRef(ref)

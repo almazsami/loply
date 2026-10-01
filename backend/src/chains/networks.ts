@@ -26,8 +26,22 @@ export type EvmNetwork = {
   chainId: number
   testnet: boolean
   finality: 'finalized_tag'
+  /**
+   * Providers that must answer - identically - before an event may become final (evm-reader.ts).
+   * Mainnet: 2, so no single node decides about money. Testnet: 1, because free providers that
+   * serve `eth_getLogs` without an API key were found for one provider per network only
+   * (2026-09-29); whoever else answers must still agree, and every event is checked by its receipt.
+   */
+  confirmQuorum: 1 | 2
   rpcUrls: readonly string[]
   mandates: Address | null
+  /** Block the mandates contract was deployed at: event scanning starts here. */
+  startBlock: bigint | null
+  /**
+   * Treasury addresses of this contract, current and past. A token transfer into one of them that
+   * no `Charged` event explains is recorded as `unattributed`.
+   */
+  treasuries: readonly Address[]
   tokens: Partial<Record<TokenSymbol, TokenConfig>>
 }
 
@@ -38,8 +52,14 @@ const catalog: Record<NetworkId, Omit<EvmNetwork, 'rpcUrls'> & { defaultRpcUrls:
     chainId: 56,
     testnet: false,
     finality: 'finalized_tag',
-    defaultRpcUrls: ['https://bsc-rpc.publicnode.com', 'https://bsc-dataseed.bnbchain.org'],
+    confirmQuorum: 2,
+    // Only one free provider serves eth_getLogs without a key (2026-09-29: bnbchain dataseeds answer
+    // "limit exceeded" even for 10 blocks; drpc free, zan, blastapi, meowrpc refuse or rate-limit).
+    // Mainnet therefore needs RPC_URLS_BSC with a second provider and refuses to start without it.
+    defaultRpcUrls: ['https://bsc-rpc.publicnode.com'],
     mandates: null,
+    startBlock: null,
+    treasuries: [],
     tokens: {
       // Binance-Peg USDT. USDC on BNB is deliberately absent (ADR 0004).
       USDT: { address: '0x55d398326f99059fF775485246999027B3197955', decimals: 18 },
@@ -51,8 +71,15 @@ const catalog: Record<NetworkId, Omit<EvmNetwork, 'rpcUrls'> & { defaultRpcUrls:
     chainId: 137,
     testnet: false,
     finality: 'finalized_tag',
-    defaultRpcUrls: ['https://polygon-bor-rpc.publicnode.com'],
+    confirmQuorum: 2,
+    // Two independent providers at least: finality is decided only when they agree (evm-reader.ts).
+    // Checked 2026-09-29: both answer chain 137 and agree on `finalized`. Not used: polygon-rpc.com
+    // ("API key disabled"); 1rpc.io/matic (its `finalized` was ~1840 blocks, about an hour, behind -
+    // safe, since the lowest answer wins, but every payment would wait that hour).
+    defaultRpcUrls: ['https://polygon-bor-rpc.publicnode.com', 'https://polygon.drpc.org'],
     mandates: null,
+    startBlock: null,
+    treasuries: [],
     tokens: {
       USDT: { address: '0xc2132D05D31c914a87C6611C10748AEb04B58e8F', decimals: 6 },
       // Native Circle USDC; bridged USDC.e (0x2791...4174) must never be used (ADR 0004).
@@ -65,9 +92,12 @@ const catalog: Record<NetworkId, Omit<EvmNetwork, 'rpcUrls'> & { defaultRpcUrls:
     chainId: 97,
     testnet: true,
     finality: 'finalized_tag',
+    confirmQuorum: 1,
     defaultRpcUrls: ['https://bsc-testnet-rpc.publicnode.com', 'https://data-seed-prebsc-1-s1.bnbchain.org:8545'],
     // Our deployment of 2026-09-28, contracts/deployments/bsc-testnet.json.
     mandates: '0x671c297D970e37d12214bF7723b7892c544732d0',
+    startBlock: 133674293n,
+    treasuries: ['0x40e2Ccc53eCc3C2f61E628A01031143774B0af20'],
     tokens: {
       // Worthless TestUSD standing in for USDT; 6 decimals like USDT on Polygon.
       USDT: { address: '0xFdB1590f1E35D1243f1d62E63b6997bfcB471021', decimals: 6 },
@@ -79,6 +109,7 @@ const catalog: Record<NetworkId, Omit<EvmNetwork, 'rpcUrls'> & { defaultRpcUrls:
     chainId: 80002,
     testnet: true,
     finality: 'finalized_tag',
+    confirmQuorum: 1,
     // rpc-amoy.polygon.technology failed its TLS handshake on 2026-09-28; kept as a fallback.
     defaultRpcUrls: [
       'https://polygon-amoy-bor-rpc.publicnode.com',
@@ -88,6 +119,8 @@ const catalog: Record<NetworkId, Omit<EvmNetwork, 'rpcUrls'> & { defaultRpcUrls:
     // Our deployment of 2026-09-28, contracts/deployments/polygon-amoy.json. Same addresses as on
     // BSC testnet: same deployer, same nonces.
     mandates: '0x671c297D970e37d12214bF7723b7892c544732d0',
+    startBlock: 48781737n,
+    treasuries: ['0x40e2Ccc53eCc3C2f61E628A01031143774B0af20'],
     tokens: {
       USDT: { address: '0xFdB1590f1E35D1243f1d62E63b6997bfcB471021', decimals: 6 },
     },
@@ -133,7 +166,12 @@ export function loadNetworks(source: Record<string, string | undefined>): EvmNet
         `Network "${entry.id}" is ${entry.testnet ? 'a testnet' : 'mainnet'} but LOPLY_NETWORK_MODE=${mode}`,
       )
     }
-    return validateNetwork({ ...entry, rpcUrls: parseRpcUrls(entry.id, source[rpcEnvName(entry.id)]) ?? defaultRpcUrls })
+    const rpcUrls = parseRpcUrls(entry.id, source[rpcEnvName(entry.id)]) ?? defaultRpcUrls
+    // With real money, no single node may decide that a payment is final.
+    if (!entry.testnet && new Set(rpcUrls).size < 2) {
+      throw new NetworkConfigError(`${rpcEnvName(entry.id)} must list at least two independent providers on mainnet`)
+    }
+    return validateNetwork({ ...entry, rpcUrls })
   })
 }
 
@@ -172,6 +210,7 @@ export function validateNetwork(network: EvmNetwork): EvmNetwork {
   return {
     ...network,
     mandates: network.mandates === null ? null : checkedAddress(`${network.id} mandates`, network.mandates),
+    treasuries: network.treasuries.map((t, i) => checkedAddress(`${network.id} treasury ${i}`, t)),
     tokens,
   }
 }

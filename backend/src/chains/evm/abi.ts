@@ -46,3 +46,86 @@ export const loplyMandatesReadAbi = [
 
 /** `LoplyMandates.MandateStatus`. */
 export const mandateStatus = { None: 0, Active: 1, Cancelled: 2 } as const
+
+/** Events the confirmation service reads. `abi.anvil.test.ts` checks them against the build. */
+export const loplyMandatesEventsAbi = [
+  {
+    type: 'event',
+    name: 'MandateCreated',
+    inputs: [
+      { name: 'mandateId', type: 'uint256', indexed: true },
+      { name: 'payer', type: 'address', indexed: true },
+      { name: 'token', type: 'address', indexed: true },
+      { name: 'price', type: 'uint256', indexed: false },
+      { name: 'capPerPeriod', type: 'uint256', indexed: false },
+      { name: 'period', type: 'uint32', indexed: false },
+      { name: 'maxCycles', type: 'uint16', indexed: false },
+      { name: 'expiry', type: 'uint40', indexed: false },
+      { name: 'checkoutRef', type: 'bytes32', indexed: false },
+    ],
+  },
+  {
+    type: 'event',
+    name: 'Charged',
+    inputs: [
+      { name: 'mandateId', type: 'uint256', indexed: true },
+      { name: 'payer', type: 'address', indexed: true },
+      { name: 'token', type: 'address', indexed: false },
+      { name: 'treasury', type: 'address', indexed: false },
+      { name: 'amount', type: 'uint256', indexed: false },
+      { name: 'cycle', type: 'uint16', indexed: false },
+      { name: 'chargedInWindow', type: 'uint256', indexed: false },
+      { name: 'chargeRef', type: 'bytes32', indexed: true },
+    ],
+  },
+  {
+    type: 'event',
+    name: 'ChargeFailed',
+    inputs: [
+      { name: 'mandateId', type: 'uint256', indexed: true },
+      { name: 'chargeRef', type: 'bytes32', indexed: true },
+      { name: 'reason', type: 'uint8', indexed: false },
+    ],
+  },
+  {
+    type: 'event',
+    name: 'MandateCancelled',
+    inputs: [{ name: 'mandateId', type: 'uint256', indexed: true }],
+  },
+  {
+    type: 'event',
+    name: 'CapUpdated',
+    inputs: [
+      { name: 'mandateId', type: 'uint256', indexed: true },
+      { name: 'oldCap', type: 'uint256', indexed: false },
+      { name: 'newCap', type: 'uint256', indexed: false },
+    ],
+  },
+  {
+    type: 'event',
+    name: 'TreasuryProposed',
+    inputs: [
+      { name: 'newTreasury', type: 'address', indexed: true },
+      { name: 'eta', type: 'uint256', indexed: false },
+    ],
+  },
+  {
+    type: 'event',
+    name: 'TreasuryChanged',
+    inputs: [
+      { name: 'previousTreasury', type: 'address', indexed: true },
+      { name: 'newTreasury', type: 'address', indexed: true },
+    ],
+  },
+] as const
+
+/** ERC-20 `Transfer`, to catch money reaching the treasury outside a mandate. */
+export const erc20TransferEventAbi = {
+  type: 'event',
+  name: 'Transfer',
+  inputs: [
+    { name: 'from', type: 'address', indexed: true },
+    { name: 'to', type: 'address', indexed: true },
+    { name: 'value', type: 'uint256', indexed: false },
+  ],
+} as const

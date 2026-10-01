@@ -35,7 +35,10 @@ export async function artifact(file: string, name: string): Promise<{ abi: Abi; 
 export async function startAnvil(chainId: number) {
   const port = 20_000 + Math.floor(Math.random() * 40_000)
   const url = `http://127.0.0.1:${port}`
-  const proc: ChildProcess = spawn('anvil', ['--port', String(port), '--chain-id', String(chainId), '--silent'], {
+  // One slot per epoch: anvil then tags `finalized` two blocks behind the head, like a fast-finality
+  // chain, so tests can finalize a block by mining two more.
+  const args = ['--port', String(port), '--chain-id', String(chainId), '--slots-in-an-epoch', '1', '--silent']
+  const proc: ChildProcess = spawn('anvil', args, {
     stdio: 'ignore',
   })
   const publicClient = createPublicClient({ transport: http(url) })

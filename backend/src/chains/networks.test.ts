@@ -13,11 +13,39 @@ describe('loadNetworks', () => {
   })
 
   test('mainnet tokens carry the decimals from ADR 0004', () => {
-    const [bsc, polygon] = loadNetworks({ LOPLY_NETWORK_MODE: 'mainnet', LOPLY_NETWORKS: 'bsc,polygon' })
+    const [bsc, polygon] = loadNetworks({
+      LOPLY_NETWORK_MODE: 'mainnet',
+      LOPLY_NETWORKS: 'bsc,polygon',
+      RPC_URLS_BSC: 'https://a.example,https://b.example',
+    })
     expect(bsc!.tokens.USDT!.decimals).toBe(18)
     expect(bsc!.tokens.USDC).toBeUndefined()
     expect(polygon!.tokens.USDT!.decimals).toBe(6)
     expect(polygon!.tokens.USDC!.address).toBe('0x3c499c542cEF5E3811e1192ce70d8cC03d5c3359')
+  })
+
+  test('testnet contract, start block and treasury match the recorded deployments', async () => {
+    for (const net of loadNetworks({})) {
+      const file = new URL(`../../../contracts/deployments/${net.id}.json`, import.meta.url)
+      const deployment = await Bun.file(file).json()
+      expect(net.mandates).toBe(deployment.mandates)
+      expect(net.startBlock).toBe(BigInt(deployment.scanFromBlock))
+      expect(net.treasuries).toEqual([deployment.treasury])
+    }
+  })
+
+  test('mainnet needs two independent providers, testnet may run on one', () => {
+    const [polygon] = loadNetworks({ LOPLY_NETWORK_MODE: 'mainnet', LOPLY_NETWORKS: 'polygon' })
+    expect(new Set(polygon!.rpcUrls).size).toBeGreaterThanOrEqual(2)
+    expect(polygon!.confirmQuorum).toBe(2)
+    // BSC has no second free provider for logs: mainnet refuses to start until one is configured.
+    expect(() => loadNetworks({ LOPLY_NETWORK_MODE: 'mainnet', LOPLY_NETWORKS: 'bsc' })).toThrow('at least two')
+    const [bsc] = loadNetworks({ LOPLY_NETWORK_MODE: 'mainnet', LOPLY_NETWORKS: 'bsc', RPC_URLS_BSC: 'https://a.example,https://b.example' })
+    expect(bsc!.confirmQuorum).toBe(2)
+    expect(() =>
+      loadNetworks({ LOPLY_NETWORK_MODE: 'mainnet', LOPLY_NETWORKS: 'bsc', RPC_URLS_BSC: 'https://a.example,https://a.example' }),
+    ).toThrow('at least two independent providers')
+    expect(loadNetworks({ LOPLY_NETWORKS: 'bsc-testnet', RPC_URLS_BSC_TESTNET: 'https://a.example' })).toHaveLength(1)
   })
 
   test('rejects an unknown network', () => {
@@ -68,8 +96,11 @@ describe('validateNetwork', () => {
     chainId: 80002,
     testnet: true,
     finality: 'finalized_tag',
+    confirmQuorum: 1,
     rpcUrls: ['https://x.example'],
     mandates: null,
+    startBlock: null,
+    treasuries: [],
     tokens: {},
   }
   const usdt = '0xc2132D05D31c914a87C6611C10748AEb04B58e8F' as const
