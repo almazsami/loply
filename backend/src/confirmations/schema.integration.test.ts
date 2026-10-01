@@ -53,7 +53,13 @@ test('a row that is not final can be deleted; the table cannot be truncated', as
   const row = await prisma.chainEvent.create({ data: { ...base, blockHash: '0xdel', status: 'seen' } })
   await prisma.chainEvent.delete({ where: { id: row.id } })
   expect(await prisma.chainEvent.count({ where: { id: row.id } })).toBe(0)
-  await expect(run(prisma.$executeRawUnsafe('TRUNCATE chain_event'))).rejects.toThrow(/cannot be truncated/)
+  // The ledger's foreign key now refuses a plain TRUNCATE first; CASCADE reaches the triggers.
+  await expect(run(prisma.$executeRawUnsafe('TRUNCATE chain_event'))).rejects.toThrow()
+  await expect(run(prisma.$executeRawUnsafe('TRUNCATE chain_event CASCADE'))).rejects.toThrow(/cannot be truncated|append-only/)
+  const [own] = await prisma.$queryRawUnsafe<{ n: bigint }[]>(
+    `SELECT count(*) AS n FROM pg_trigger WHERE tgrelid = 'chain_event'::regclass AND tgname = 'chain_event_no_truncate'`,
+  )
+  expect(Number(own!.n)).toBe(1)
 })
 
 // numeric(78,0) silently rounds a fraction ('1.5' becomes 2), so fractions are stopped earlier:
