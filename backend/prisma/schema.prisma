@@ -91,6 +91,7 @@ model LedgerAccount {
   normalSide String        @map("normal_side") // D | C
   merchantId String?       @map("merchant_id")
   createdAt  DateTime      @default(now()) @map("created_at")
+  merchant   Merchant?     @relation(fields: [merchantId], references: [id], onDelete: Restrict, onUpdate: Restrict)
   entries    LedgerEntry[]
 
   @@map("ledger_account")
@@ -104,11 +105,14 @@ model LedgerTransaction {
   asset          String
   /// Only `chain_event` rows with status `final` (spec §3.1).
   chainEventId   BigInt?       @unique @map("chain_event_id")
+  /// The contract does not stop a repeated chargeRef: one intent pays out at most once.
+  chargeIntentId BigInt?       @unique @map("charge_intent_id")
   details        Json
   createdAt      DateTime      @default(now()) @map("created_at")
   /// Database transaction that opened it; only it may add entries (migration `ledger`).
   createdTxid    BigInt        @default(dbgenerated("txid_current()")) @map("created_txid")
   chainEvent     ChainEvent?   @relation(fields: [chainEventId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  chargeIntent   ChargeIntent? @relation(fields: [chargeIntentId], references: [id], onDelete: Restrict, onUpdate: Restrict)
   entries        LedgerEntry[]
 
   @@map("ledger_transaction")
@@ -127,4 +131,53 @@ model LedgerEntry {
   @@index([accountId])
   @@index([transactionId])
   @@map("ledger_entry")
+}
+
+/// Minimal for stage 4: the ledger needs to know whose money it is. Stage 5 adds API keys and plans.
+model Merchant {
+  id        String          @id @default(uuid())
+  name      String
+  createdAt DateTime        @default(now()) @map("created_at")
+  accounts  LedgerAccount[]
+  intents   ChargeIntent[]
+
+  @@map("merchant")
+}
+
+/// Written before a charge is sent (keeper, stage 5); the contract echoes `chargeRef` in `Charged`.
+/// Without a matching intent a charge is nobody's money (ledger-and-aml-spec §3.1). The split is
+/// fixed here and checked by the database: amount = merchantCredit + commission + transactionFee.
+model ChargeIntent {
+  id             BigInt   @id @default(autoincrement())
+  network        String
+  /// bytes32, lowercase hex with 0x.
+  chargeRef      String   @map("charge_ref")
+  mandateId      Decimal  @map("mandate_id") @db.Decimal(78, 0)
+  merchantId     String   @map("merchant_id")
+  /// Token contract, lowercase.
+  token          String
+  amount         Decimal  @db.Decimal(78, 0)
+  merchantCredit Decimal  @map("merchant_credit") @db.Decimal(78, 0)
+  commission     Decimal  @db.Decimal(78, 0)
+  transactionFee Decimal  @map("transaction_fee") @db.Decimal(78, 0)
+  feeBearer      String   @map("fee_bearer") // customer | merchant
+  createdAt      DateTime @default(now()) @map("created_at")
+  merchant       Merchant @relation(fields: [merchantId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  ledger         LedgerTransaction?
+
+  @@unique([network, chargeRef])
+  @@map("charge_intent")
+}
+
+/// Something a person must look at: money parked in suspense, an outflow nobody ordered. The
+/// Telegram notifier (AGENTS.md) reads from here. One incident per chain event at most.
+model LedgerIncident {
+  id           BigInt   @id @default(autoincrement())
+  network      String
+  kind         String // charge_unmatched | treasury_inflow | unexplained_outflow | reconciliation
+  chainEventId BigInt?  @unique @map("chain_event_id")
+  details      Json
+  createdAt    DateTime @default(now()) @map("created_at")
+
+  @@map("ledger_incident")
 }

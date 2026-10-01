@@ -15,7 +15,9 @@ contract TestCharge is Script {
         LoplyMandates mandates = LoplyMandates(vm.envAddress("MANDATES_ADDRESS"));
         uint256 id = vm.envUint("MANDATE_ID");
         uint256 amount = vm.envUint("AMOUNT");
-        charge(vm.envUint("KEEPER_PRIVATE_KEY"), mandates, id, amount, keccak256(abi.encode("loply-stage-3", block.timestamp)));
+        // CHARGE_REF lets the ledger test write the charge intent before the charge is sent.
+        bytes32 chargeRef = vm.envOr("CHARGE_REF", keccak256(abi.encode("loply-stage-3", block.timestamp)));
+        charge(vm.envUint("KEEPER_PRIVATE_KEY"), mandates, id, amount, chargeRef);
         console.log("charged mandate", id, "amount", amount);
     }
 
