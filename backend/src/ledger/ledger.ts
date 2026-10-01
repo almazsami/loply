@@ -24,6 +24,7 @@ export type Posting = {
   asset: string
   chainEventId?: bigint
   chargeIntentId?: bigint
+  treasurySweepId?: bigint
   details?: Record<string, unknown>
   lines: Line[]
 }
@@ -54,7 +55,7 @@ export class LedgerStateError extends Error {
 }
 
 /** Kinds that move money on our addresses. The rest are status, not money. */
-const MONEY_KINDS = ['charged', 'treasury_inflow'] as const
+const MONEY_KINDS = ['charged', 'treasury_inflow', 'treasury_outflow'] as const
 
 export function isUniqueViolation(error: unknown): boolean {
   return error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002'
@@ -85,6 +86,7 @@ export async function writePosting(tx: Tx, p: Posting) {
       asset: p.asset,
       chainEventId: p.chainEventId,
       chargeIntentId: p.chargeIntentId,
+      treasurySweepId: p.treasurySweepId,
       details: (p.details ?? {}) as Prisma.InputJsonValue,
     },
   })
@@ -96,7 +98,7 @@ export async function writePosting(tx: Tx, p: Posting) {
 
 export type LedgerOptions = {
   prisma: DbClient
-  networks: Pick<EvmNetwork, 'id' | 'tokens'>[]
+  networks: Pick<EvmNetwork, 'id' | 'tokens' | 'treasuries' | 'payouts'>[]
   log?: (line: Record<string, unknown>) => void
 }
 
@@ -189,6 +191,7 @@ export function createLedger(options: LedgerOptions) {
           await park(tx, e, asset, amount, 'charge_unmatched', { reason, chargeIntentId: intent?.id.toString() ?? null })
           return 'suspense' as const
         }
+        if (e.kind === 'treasury_outflow') return outflow(tx, e, asset, amount)
         await park(tx, e, asset, amount, 'treasury_inflow', {})
         return 'suspense' as const
       }, txOptions)
@@ -197,6 +200,105 @@ export function createLedger(options: LedgerOptions) {
       if (isUniqueViolation(error)) return 'duplicate'
       throw error
     }
+  }
+
+  /**
+   * Tokens left a treasury. Booked as a sweep only when they went to our payout address in exactly
+   * the amount of an open plan; anything else is theft or a mistake: the network halts (spec §3.2).
+   */
+  async function outflow(tx: Tx, e: Event, asset: string, amount: bigint): Promise<'posted' | 'suspense'> {
+    const t = e.payload as { from?: string; to?: string }
+    const from = (t.from ?? '').toLowerCase()
+    const to = (t.to ?? '').toLowerCase()
+    const ours = network(e.network).payouts.some((p) => p.toLowerCase() === to)
+    const sweep = ours
+      ? await tx.treasurySweep.findFirst({
+          where: { network: e.network, asset, token: (e.token ?? '').toLowerCase(), fromAddress: from, toAddress: to, amount: amount.toString(), ledger: { is: null }, cancel: { is: null } },
+          orderBy: { id: 'asc' },
+        })
+      : null
+    if (sweep) {
+      await writePosting(tx, {
+        idempotencyKey: `chain_event:${e.id}`,
+        kind: 'sweep',
+        asset,
+        chainEventId: e.id,
+        treasurySweepId: sweep.id,
+        details: { sweepId: sweep.id.toString() },
+        lines: [
+          { account: accounts.payout(asset), side: 'D', amount },
+          { account: accounts.incoming(asset), side: 'C', amount },
+        ],
+      })
+      return 'posted'
+    }
+    // Book what left, from the free treasury money first, then from quarantine, so the ledger keeps
+    // matching the chain while a person investigates.
+    const incoming = accounts.incoming(asset)
+    const quarantine = accounts.quarantine(asset)
+    const have = await lockBalances(tx, [incoming, quarantine])
+    const fromIncoming = amount < have.get(incoming.code)! ? amount : have.get(incoming.code)!
+    const fromQuarantine = amount - fromIncoming
+    const details = { reason: ours ? 'no_matching_sweep' : 'not_our_payout_address', chainEventId: e.id.toString(), txHash: e.txHash }
+    if (fromQuarantine <= have.get(quarantine.code)!) {
+      const lines: Line[] = [{ account: accounts.unexplainedOutflow(asset), side: 'D', amount }]
+      if (fromIncoming > 0n) lines.push({ account: incoming, side: 'C', amount: fromIncoming })
+      if (fromQuarantine > 0n) lines.push({ account: quarantine, side: 'C', amount: fromQuarantine })
+      await writePosting(tx, { idempotencyKey: `chain_event:${e.id}`, kind: 'unexplained_outflow', asset, chainEventId: e.id, details, lines })
+    }
+    // More left than the ledger holds: the ledger already disagrees with the chain. No posting; the
+    // halt runbook has a person add the compensating entry before clearing the halt.
+    await tx.ledgerIncident.create({ data: { network: e.network, kind: 'unexplained_outflow', chainEventId: e.id, details } })
+    await tx.chainHalt.createMany({ data: [{ network: e.network, reason: 'unexplained_outflow', details }], skipDuplicates: true })
+    log({ level: 'alert', event: 'halted', reason: 'unexplained_outflow', network: e.network, chainEventId: e.id.toString() })
+    return 'suspense'
+  }
+
+  /**
+   * Plans the daily sweep of one asset (spec §3.2): what the payout address lacks to cover every
+   * merchant's available and reserved money, capped by the free treasury money. Returns the plan
+   * for the signer, or null when nothing is owed. One open plan per asset at a time.
+   */
+  async function planSweep(networkId: string, symbol: string) {
+    const n = network(networkId)
+    const token = (n.tokens as Record<string, { address: string } | undefined>)[symbol]
+    if (!token) throw new LedgerStateError(`${networkId}: no token ${symbol}`)
+    if (n.treasuries.length !== 1) throw new LedgerStateError(`${networkId}: sweep needs exactly one treasury, plan it by hand`)
+    if (n.payouts.length === 0) throw new LedgerStateError(`${networkId}: no payout address configured`)
+    const asset = assetOf(n, token.address)
+    return prisma.$transaction(async (tx) => {
+      // Two planners for the same asset queue up here instead of both planning the same money.
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`sweep:${asset}`}))`
+      const open = await tx.treasurySweep.findFirst({ where: { asset, ledger: { is: null }, cancel: { is: null } } })
+      if (open) throw new LedgerStateError(`${asset}: sweep ${open.id} is still open; wait for it or cancel it`)
+      const [owed] = await tx.$queryRaw<{ total: Prisma.Decimal | null }[]>`
+        SELECT SUM(CASE WHEN e.side = a.normal_side THEN e.amount ELSE -e.amount END) AS total
+        FROM ledger_entry e JOIN ledger_account a ON a.id = e.account_id
+        WHERE a.asset = ${asset} AND a.merchant_id IS NOT NULL
+          AND (a.code LIKE '%:available' OR a.code LIKE '%:payout_reserved')`
+      const need = BigInt((owed?.total ?? new Prisma.Decimal(0)).toFixed(0)) - (await balance(accounts.payout(asset).code, tx))
+      const free = await balance(accounts.incoming(asset).code, tx)
+      const amount = need < free ? need : free
+      if (amount <= 0n) return null
+      return tx.treasurySweep.create({
+        data: {
+          network: networkId,
+          asset,
+          token: token.address.toLowerCase(),
+          fromAddress: n.treasuries[0]!.toLowerCase(),
+          toAddress: n.payouts[0]!.toLowerCase(),
+          amount: amount.toString(),
+        },
+      })
+    }, txOptions)
+  }
+
+  /** Withdraws a plan that will not be sent. An outflow matching only a cancelled plan halts the network. */
+  async function cancelSweep(sweepId: bigint, reason: string) {
+    const sweep = await prisma.treasurySweep.findUnique({ where: { id: sweepId }, include: { ledger: { select: { id: true } } } })
+    if (!sweep) throw new LedgerStateError(`no sweep ${sweepId}`)
+    if (sweep.ledger) throw new LedgerStateError(`sweep ${sweepId} is already on chain`)
+    await prisma.treasurySweepCancel.createMany({ data: [{ sweepId, reason }], skipDuplicates: true })
   }
 
   /** Money is on the treasury but nobody's yet: suspense, and an incident for a person. */
@@ -234,6 +336,11 @@ export function createLedger(options: LedgerOptions) {
         if (outcome === 'suspense') {
           report.suspense++
           log({ level: 'alert', event: 'suspense', network: networkId, chainEventId: e.id.toString(), kind: e.kind })
+          // An unexplained outflow halted the network: nothing after it moves until a person looks.
+          if (e.kind === 'treasury_outflow') {
+            report.halted = true
+            return report
+          }
         }
       }
       if (events.length < batch) return report
@@ -250,7 +357,7 @@ export function createLedger(options: LedgerOptions) {
       skipDuplicates: true,
     })
     const codes = refs.map((a) => a.code)
-    await tx.$queryRaw`SELECT id FROM ledger_account WHERE code = ANY(${codes}) ORDER BY id FOR UPDATE`
+    await tx.$executeRaw`SELECT id FROM ledger_account WHERE code = ANY(${codes}) ORDER BY id FOR UPDATE`
     const out = new Map<string, bigint>()
     for (const code of codes) out.set(code, await balance(code, tx))
     return out
@@ -405,7 +512,7 @@ export function createLedger(options: LedgerOptions) {
     return total
   }
 
-  return { createChargeIntent, postFinalEvents, amlDecision, releaseHold, reservePayout, cancelPayout, balance }
+  return { createChargeIntent, postFinalEvents, amlDecision, releaseHold, reservePayout, cancelPayout, planSweep, cancelSweep, balance }
 }
 
 export type Ledger = ReturnType<typeof createLedger>

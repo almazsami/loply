@@ -48,27 +48,27 @@ model ChainIncident {
 }
 
 model ChainEvent {
-  id          BigInt    @id @default(autoincrement())
+  id          BigInt             @id @default(autoincrement())
   network     String
   /// Idempotency key from chain-adapter-spec §1: EVM `txHash:logIndex`.
-  eventId     String    @map("event_id")
+  eventId     String             @map("event_id")
   /// The same eventId may appear in two forks; the block hash tells the copies apart.
-  blockHash   String    @map("block_hash")
-  blockNumber BigInt    @map("block_number")
-  txHash      String    @map("tx_hash")
-  kind        String // mandate_created | charged | charge_failed | mandate_cancelled | cap_updated | treasury_changed | treasury_inflow
+  blockHash   String             @map("block_hash")
+  blockNumber BigInt             @map("block_number")
+  txHash      String             @map("tx_hash")
+  kind        String // mandate_created | charged | charge_failed | mandate_cancelled | cap_updated | treasury_changed | treasury_inflow | treasury_outflow
   status      String // seen | final | reverted_by_reorg
   /// Treasury inflow not produced by a mandate charge: `unattributed`, manual review.
   attribution String?
-  mandateId   Decimal?  @map("mandate_id") @db.Decimal(78, 0)
+  mandateId   Decimal?           @map("mandate_id") @db.Decimal(78, 0)
   token       String?
   /// Minimal token units. Integer by construction: numeric(78,0) holds any uint256.
-  amount      Decimal?  @db.Decimal(78, 0)
+  amount      Decimal?           @db.Decimal(78, 0)
   /// Every decoded field, integers as decimal strings.
   payload     Json
-  seenAt      DateTime  @default(now()) @map("seen_at")
-  finalizedAt DateTime? @map("finalized_at")
-  revertedAt  DateTime? @map("reverted_at")
+  seenAt      DateTime           @default(now()) @map("seen_at")
+  finalizedAt DateTime?          @map("finalized_at")
+  revertedAt  DateTime?          @map("reverted_at")
   ledger      LedgerTransaction?
 
   @@unique([network, eventId, blockHash])
@@ -99,21 +99,24 @@ model LedgerAccount {
 
 /// One business event. Every entry has the transaction's asset; debits equal credits.
 model LedgerTransaction {
-  id             BigInt        @id @default(autoincrement())
-  idempotencyKey String        @unique @map("idempotency_key")
-  kind           String
-  asset          String
+  id              BigInt         @id @default(autoincrement())
+  idempotencyKey  String         @unique @map("idempotency_key")
+  kind            String
+  asset           String
   /// Only `chain_event` rows with status `final` (spec §3.1).
-  chainEventId   BigInt?       @unique @map("chain_event_id")
+  chainEventId    BigInt?        @unique @map("chain_event_id")
   /// The contract does not stop a repeated chargeRef: one intent pays out at most once.
-  chargeIntentId BigInt?       @unique @map("charge_intent_id")
-  details        Json
-  createdAt      DateTime      @default(now()) @map("created_at")
+  chargeIntentId  BigInt?        @unique @map("charge_intent_id")
+  /// A planned sweep is booked by exactly one treasury outflow.
+  treasurySweepId BigInt?        @unique @map("treasury_sweep_id")
+  details         Json
+  createdAt       DateTime       @default(now()) @map("created_at")
   /// Database transaction that opened it; only it may add entries (migration `ledger`).
-  createdTxid    BigInt        @default(dbgenerated("txid_current()")) @map("created_txid")
-  chainEvent     ChainEvent?   @relation(fields: [chainEventId], references: [id], onDelete: Restrict, onUpdate: Restrict)
-  chargeIntent   ChargeIntent? @relation(fields: [chargeIntentId], references: [id], onDelete: Restrict, onUpdate: Restrict)
-  entries        LedgerEntry[]
+  createdTxid     BigInt         @default(dbgenerated("txid_current()")) @map("created_txid")
+  chainEvent      ChainEvent?    @relation(fields: [chainEventId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  chargeIntent    ChargeIntent?  @relation(fields: [chargeIntentId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  treasurySweep   TreasurySweep? @relation(fields: [treasurySweepId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  entries         LedgerEntry[]
 
   @@map("ledger_transaction")
 }
@@ -148,21 +151,21 @@ model Merchant {
 /// Without a matching intent a charge is nobody's money (ledger-and-aml-spec §3.1). The split is
 /// fixed here and checked by the database: amount = merchantCredit + commission + transactionFee.
 model ChargeIntent {
-  id             BigInt   @id @default(autoincrement())
+  id             BigInt             @id @default(autoincrement())
   network        String
   /// bytes32, lowercase hex with 0x.
-  chargeRef      String   @map("charge_ref")
-  mandateId      Decimal  @map("mandate_id") @db.Decimal(78, 0)
-  merchantId     String   @map("merchant_id")
+  chargeRef      String             @map("charge_ref")
+  mandateId      Decimal            @map("mandate_id") @db.Decimal(78, 0)
+  merchantId     String             @map("merchant_id")
   /// Token contract, lowercase.
   token          String
-  amount         Decimal  @db.Decimal(78, 0)
-  merchantCredit Decimal  @map("merchant_credit") @db.Decimal(78, 0)
-  commission     Decimal  @db.Decimal(78, 0)
-  transactionFee Decimal  @map("transaction_fee") @db.Decimal(78, 0)
-  feeBearer      String   @map("fee_bearer") // customer | merchant
-  createdAt      DateTime @default(now()) @map("created_at")
-  merchant       Merchant @relation(fields: [merchantId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  amount         Decimal            @db.Decimal(78, 0)
+  merchantCredit Decimal            @map("merchant_credit") @db.Decimal(78, 0)
+  commission     Decimal            @db.Decimal(78, 0)
+  transactionFee Decimal            @map("transaction_fee") @db.Decimal(78, 0)
+  feeBearer      String             @map("fee_bearer") // customer | merchant
+  createdAt      DateTime           @default(now()) @map("created_at")
+  merchant       Merchant           @relation(fields: [merchantId], references: [id], onDelete: Restrict, onUpdate: Restrict)
   ledger         LedgerTransaction?
 
   @@unique([network, chargeRef])
@@ -180,4 +183,34 @@ model LedgerIncident {
   createdAt    DateTime @default(now()) @map("created_at")
 
   @@map("ledger_incident")
+}
+
+/// A planned move from a treasury to our payout address (ledger-and-aml-spec §3.2). Written before the
+/// transfer is signed; the ledger books an outflow only if it matches an open sweep exactly.
+model TreasurySweep {
+  id          BigInt               @id @default(autoincrement())
+  network     String
+  asset       String
+  /// Token contract, treasury and payout address: lowercase.
+  token       String
+  fromAddress String               @map("from_address")
+  toAddress   String               @map("to_address")
+  amount      Decimal              @db.Decimal(78, 0)
+  createdAt   DateTime             @default(now()) @map("created_at")
+  ledger      LedgerTransaction?
+  cancel      TreasurySweepCancel?
+
+  @@index([network, asset])
+  @@map("treasury_sweep")
+}
+
+/// A plan that will not be sent (signing failed, superseded). Rows are never edited, so cancelling is
+/// a row of its own. An outflow matching only a cancelled plan is unexplained.
+model TreasurySweepCancel {
+  sweepId   BigInt        @id @map("sweep_id")
+  reason    String
+  createdAt DateTime      @default(now()) @map("created_at")
+  sweep     TreasurySweep @relation(fields: [sweepId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+
+  @@map("treasury_sweep_cancel")
 }

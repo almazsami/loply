@@ -17,7 +17,7 @@ let block = 1n
 // The ledger is append-only, so every test gets its own network and merchant instead of cleanup.
 async function setup() {
   const id = `lb-${randomUUID().slice(0, 8)}`
-  const net = { id, tokens: { USDT: { address: USDT, decimals: 6 } } } as unknown as Pick<EvmNetwork, 'id' | 'tokens'>
+  const net = { id, tokens: { USDT: { address: USDT, decimals: 6 } }, treasuries: [], payouts: [] } as unknown as Pick<EvmNetwork, 'id' | 'tokens' | 'treasuries' | 'payouts'>
   const ledger = createLedger({ prisma, networks: [net], log: () => {} })
   const merchant = await prisma.merchant.create({ data: { name: 'test vpn' } })
   const asset = `${id}:USDT`

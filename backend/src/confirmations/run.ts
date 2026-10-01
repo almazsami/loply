@@ -5,12 +5,9 @@
 //
 // Provider URLs with API keys live outside the repo in ~/.loply/rpc.env (RPC_URLS_<NETWORK>=a,b);
 // variables already set in the environment win. Nothing here prints a URL.
-import { existsSync, readFileSync } from 'node:fs'
-import { homedir } from 'node:os'
-import { join } from 'node:path'
-
 import { ChainMismatchError, ChainUnavailableError } from '../chains/adapter'
 import { createEvmAdapter } from '../chains/evm/evm-adapter'
+import { providerEnv } from '../chains/provider-env'
 import { loadNetworks } from '../chains/networks'
 import { createPrisma } from '../db'
 import { createLedger } from '../ledger/ledger'
@@ -25,18 +22,6 @@ const finalEveryMs = 60_000
 
 let stopping = false
 for (const signal of ['SIGINT', 'SIGTERM'] as const) process.on(signal, () => (stopping = true))
-
-function providerEnv(): Record<string, string | undefined> {
-  const file = join(homedir(), '.loply', 'rpc.env')
-  const fromFile: Record<string, string> = {}
-  if (existsSync(file)) {
-    for (const line of readFileSync(file, 'utf8').split('\n')) {
-      const match = line.match(/^(RPC_URLS_[A-Z_]+)=(.*)$/)
-      if (match) fromFile[match[1]!] = match[2]!.trim()
-    }
-  }
-  return { ...fromFile, ...process.env }
-}
 
 const networks = loadNetworks(providerEnv())
 const prisma = createPrisma(process.env.DATABASE_URL ?? localDatabaseUrl)
