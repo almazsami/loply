@@ -1,6 +1,7 @@
 import type { EvmNetwork } from '../chains/networks'
 import type { DbClient } from '../db'
 import { Prisma } from '../generated/prisma/client'
+import { boundTerms } from './mandates'
 import { formatUnits } from './pricing'
 
 type Db = Prisma.TransactionClient | DbClient
@@ -15,7 +16,8 @@ type MandateRow = Prisma.MandateGetPayload<{ include: { plan: true } }>
 export async function chargeView(db: Db, c: ChargeRow, m: MandateRow, networks: EvmNetwork[]) {
   const sent = [...c.attempts].reverse().find((a) => a.chargeIntentId !== null && ['mined', 'sent', 'signed'].includes(a.status))
   const intent = sent?.chargeIntentId ? await db.chargeIntent.findUnique({ where: { id: sent.chargeIntentId } }) : null
-  const price = await db.planPrice.findFirstOrThrow({ where: { planId: m.planId, network: m.network, token: m.token } })
+  const { network, token } = boundTerms(m)
+  const price = await db.planPrice.findFirstOrThrow({ where: { planId: m.planId, network, token } })
   const d = price.decimals
   const pick = (fromIntent: Prisma.Decimal | undefined, planned: Prisma.Decimal) => formatUnits(BigInt((fromIntent ?? planned).toFixed(0)), d)
   return {

@@ -30,12 +30,26 @@ export function checkoutRefOf(token: string) {
   return `0x${createHash('sha256').update(`loply:checkout:${token}`).digest('hex')}`
 }
 
+/** Network, token and terms of a bound mandate. An open-network one has none until bound (ADR 0009). */
+export function boundTerms(m: {
+  id: string
+  network: string | null
+  token: string | null
+  expectedPrice: Prisma.Decimal | null
+  expectedCap: Prisma.Decimal | null
+}) {
+  if (m.network === null || m.token === null || m.expectedPrice === null || m.expectedCap === null) {
+    throw new Error(`mandate ${m.id} has no network yet`)
+  }
+  return { network: m.network, token: m.token, expectedPrice: m.expectedPrice, expectedCap: m.expectedCap }
+}
+
 export function mandateView(m: MandateRow, networks: EvmNetwork[], checkoutBaseUrl: string) {
   return {
     mandate_id: m.id,
     plan_id: m.planId,
     status: m.status,
-    network: networks.find((n) => n.id === m.network)?.chain ?? m.network,
+    network: m.network === null ? null : (networks.find((n) => n.id === m.network)?.chain ?? m.network),
     token: m.token,
     customer_ref: m.customerRef,
     sign_url: `${checkoutBaseUrl}${m.checkoutToken}`,
@@ -57,7 +71,8 @@ export function mandateView(m: MandateRow, networks: EvmNetwork[], checkoutBaseU
 export type CreateMandateInput = {
   merchantId: string
   planId: string
-  network: EvmNetwork
+  /** Null: the payer picks it on the checkout page (ADR 0009). */
+  network: EvmNetwork | null
   token: string | null
   customerRef: string
   successUrl: string | null
@@ -71,11 +86,18 @@ export async function createPendingMandate(tx: Tx, input: CreateMandateInput) {
   const plan = await tx.plan.findFirst({ where: { id: input.planId, merchantId: input.merchantId }, include: { prices: true } })
   if (!plan) throw new MandateError('plan_not_found', 'Plan not found')
   if (plan.archivedAt) throw new MandateError('plan_archived', 'The plan is archived: no new subscriptions')
-  const offers = plan.prices.filter((p) => p.network === input.network.id)
-  if (offers.length === 0) throw new MandateError('network_not_in_plan', 'The plan is not offered on this network')
-  const price = input.token ? offers.find((p) => p.token === input.token) : offers.length === 1 ? offers[0] : undefined
-  if (!price) {
-    throw new MandateError(input.token ? 'token_not_in_plan' : 'token_required', input.token ? 'The plan is not offered in this token' : 'The plan has several tokens on this network: name one')
+  let price: (typeof plan.prices)[number] | null = null
+  if (input.network) {
+    const offers = plan.prices.filter((p) => p.network === input.network!.id)
+    if (offers.length === 0) throw new MandateError('network_not_in_plan', 'The plan is not offered on this network')
+    price = (input.token ? offers.find((p) => p.token === input.token) : offers.length === 1 ? offers[0] : undefined) ?? null
+    if (!price) {
+      throw new MandateError(input.token ? 'token_not_in_plan' : 'token_required', input.token ? 'The plan is not offered in this token' : 'The plan has several tokens on this network: name one')
+    }
+  } else if (input.token) {
+    throw new MandateError('network_required', 'A token can only be fixed together with a network')
+  } else if (plan.prices.length === 0) {
+    throw new MandateError('network_not_in_plan', 'The plan is not offered on any network')
   }
   const merchant = await tx.merchant.findUniqueOrThrow({ where: { id: input.merchantId } })
   const expectedPeriod = onchainPeriodSeconds(plan.periodSeconds, merchant.periodToleranceSeconds)
@@ -87,8 +109,8 @@ export async function createPendingMandate(tx: Tx, input: CreateMandateInput) {
       id: newId('md'),
       merchantId: input.merchantId,
       planId: plan.id,
-      network: input.network.id,
-      token: price.token,
+      network: input.network?.id ?? null,
+      token: price?.token ?? null,
       customerRef: input.customerRef,
       successUrl: input.successUrl,
       metadata: input.metadata as Prisma.InputJsonValue,
@@ -96,8 +118,8 @@ export async function createPendingMandate(tx: Tx, input: CreateMandateInput) {
       checkoutToken: token,
       checkoutRef: checkoutRefOf(token),
       linkExpiresAt: new Date(Date.now() + linkLifetimeMs),
-      expectedPrice: price.price,
-      expectedCap: price.cap,
+      expectedPrice: price?.price ?? null,
+      expectedCap: price?.cap ?? null,
       expectedPeriod,
       expectedMaxCycles: plan.maxCharges ?? 0,
       retryDays: Math.min(input.retryDays ?? plan.retryDays, maxRetry),
@@ -163,22 +185,34 @@ export function createMandateProcessor(opts: {
   async function bind(tx: Tx, e: ChainEventRow): Promise<string> {
     const p = e.payload as unknown as CreatedPayload
     const ref = (p.checkoutRef ?? '').toLowerCase()
-    const found = await tx.$queryRaw<{ id: string }[]>`SELECT id FROM mandate WHERE checkout_ref = ${ref} AND network = ${e.network} FOR UPDATE`
+    // An open-network order (ADR 0009) binds on whichever network of the plan the payer signed first.
+    const found = await tx.$queryRaw<{ id: string }[]>`SELECT id FROM mandate WHERE checkout_ref = ${ref} FOR UPDATE`
     if (found.length === 0) return 'no_order'
     const m = await tx.mandate.findUniqueOrThrow({ where: { id: found[0]!.id }, include: { plan: { include: { prices: true } } } })
+    // A pending order fixed to another network is not this network's order. Once bound, a second
+    // mandate anywhere is the payer's spare allowance: worth a look either way.
+    if (m.network !== null && m.network !== e.network && m.status === 'pending') return 'no_order'
     if (m.status !== 'pending') {
       if (m.status === 'active') log({ level: 'alert', event: 'second_mandate_for_order', network: e.network, chainEventId: e.id.toString() })
       return `not_pending:${m.status}`
     }
     if (e.seenAt.getTime() > m.linkExpiresAt.getTime()) return 'link_expired'
-    const offer = m.plan.prices.find((x) => x.network === m.network && x.token === m.token)!
+    // Fixed network: the terms frozen in the mandate. Open: the plan's frozen tariff of the network and
+    // token the payer signed; the plan's prices never change, so this is what the merchant agreed to.
+    const offer =
+      m.network === null
+        ? m.plan.prices.find((x) => x.network === e.network && x.tokenAddress === p.token.toLowerCase())
+        : m.plan.prices.find((x) => x.network === m.network && x.token === m.token)
+    if (!offer) return 'terms_mismatch:token'
+    const expectedPrice = m.expectedPrice ?? offer.price
+    const expectedCap = m.expectedCap ?? offer.cap
     const cap = BigInt(p.capPerPeriod)
     const mismatch =
       p.token.toLowerCase() !== offer.tokenAddress
         ? 'token'
-        : BigInt(p.price) !== BigInt(m.expectedPrice.toFixed(0))
+        : BigInt(p.price) !== BigInt(expectedPrice.toFixed(0))
           ? 'price'
-          : cap < BigInt(offer.amount.toFixed(0)) || cap > BigInt(m.expectedCap.toFixed(0))
+          : cap < BigInt(offer.amount.toFixed(0)) || cap > BigInt(expectedCap.toFixed(0))
             ? 'cap'
             : Number(p.period) !== m.expectedPeriod
               ? 'period'
@@ -197,6 +231,11 @@ export function createMandateProcessor(opts: {
       where: { id: m.id },
       data: {
         status: 'active',
+        // Filled once here for an open-network order; the database allows it only together with binding.
+        network: e.network,
+        token: offer.token,
+        expectedPrice,
+        expectedCap,
         chainMandateId: p.mandateId,
         payerAddress: p.payer,
         activatedAt: now,

@@ -19,7 +19,7 @@ const createSchema = z
   .object({
     plan_id: z.string().min(1).max(64),
     customer_ref: z.string().trim().min(1).max(200),
-    network: z.enum(['bsc', 'polygon', 'solana']),
+    network: z.enum(['bsc', 'polygon', 'solana']).optional(),
     token: z.enum(['USDT', 'USDC']).optional(),
     success_url: z
       .string()
@@ -54,8 +54,8 @@ export function createMandateRoutes(opts: {
 
   routes.post('/', (c) => {
     const body = parseBody(createSchema, c.get('rawBody'))
-    const network = networks.find((n) => n.chain === body.network)
-    if (!network) throw unprocessable('network_not_available', 'Network is not available', { network: body.network })
+    const network = body.network === undefined ? null : (networks.find((n) => n.chain === body.network) ?? null)
+    if (body.network !== undefined && !network) throw unprocessable('network_not_available', 'Network is not available', { network: body.network })
     return idempotent(c, prisma, async (tx) => {
       try {
         const m = await createPendingMandate(tx, {
@@ -107,6 +107,7 @@ export function createMandateRoutes(opts: {
    * free reads; when the chain does not answer the field is null, the rest of the answer stands.
    */
   async function onchain(m: Prisma.MandateGetPayload<{ include: { plan: { include: { prices: true } } } }>) {
+    if (m.network === null) return null
     const chain = opts.chains.get(m.network)
     const network = networks.find((n) => n.id === m.network)
     if (!chain || !network?.mandates || m.chainMandateId === null || !m.payerAddress) return null

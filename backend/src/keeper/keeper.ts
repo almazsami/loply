@@ -9,6 +9,7 @@ import { Prisma } from '../generated/prisma/client'
 import type { Ledger } from '../ledger/ledger'
 import { recordEvent } from '../webhooks/outbox'
 import { chargeView } from '../billing/charges'
+import { boundTerms } from '../billing/mandates'
 import type { ChainWriter } from './chain-writer'
 
 /**
@@ -72,14 +73,15 @@ export function createKeeper(opts: KeeperOptions) {
     let created = 0
     for (const m of due) {
       const cycle = await prisma.charge.count({ where: { mandateId: m.id } })
-      const offer = m.plan.prices.find((p) => p.network === m.network && p.token === m.token)!
+      const bound = boundTerms(m)
+      const offer = m.plan.prices.find((p) => p.network === bound.network && p.token === bound.token)!
       try {
         await prisma.charge.create({
           data: {
             id: newId('ch'),
             merchantId: m.merchantId,
             mandateId: m.id,
-            network: m.network,
+            network: bound.network,
             cycle,
             // The mandate's next due date is the source of truth (it may have been rebased, settlement.ts).
             dueAt: m.nextChargeAt!,
@@ -267,7 +269,7 @@ export function createKeeper(opts: KeeperOptions) {
           chargeRef,
           mandateId: call.mandateId,
           merchantId: charge.merchantId,
-          token: (await tx.planPrice.findFirstOrThrow({ where: { planId: mandate.planId, network: network.id, token: mandate.token } })).tokenAddress,
+          token: (await tx.planPrice.findFirstOrThrow({ where: { planId: mandate.planId, network: network.id, token: boundTerms(mandate).token } })).tokenAddress,
           amount: split.amount,
           merchantCredit: split.merchantCredit,
           commission: split.commission,

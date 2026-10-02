@@ -98,8 +98,8 @@ describe('POST /v1/mandates', () => {
     expect(row.checkoutRef).toBe(`0x${createHash('sha256').update(`loply:checkout:${token}`).digest('hex')}`)
     // Monthly plan, default tolerance 5 days: the on-chain period must be 25 days (ADR 0002).
     expect(row).toMatchObject({ expectedPeriod: 25 * day, expectedMaxCycles: 12 })
-    expect(row.expectedPrice.toFixed(0)).toBe('4000000')
-    expect(row.expectedCap.toFixed(0)).toBe('8000000')
+    expect(row.expectedPrice!.toFixed(0)).toBe('4000000')
+    expect(row.expectedCap!.toFixed(0)).toBe('8000000')
     expect(Date.parse(body.expires_at) - Date.now()).toBeGreaterThan(23 * 3600 * 1000)
   })
 
@@ -306,5 +306,113 @@ describe('database guards', () => {
     const s = await setup()
     const { body } = await s.newMandate()
     await expect(run(prisma.mandate.update({ where: { id: body.mandate_id }, data: { status: 'active' } }))).rejects.toThrow()
+  })
+})
+
+/** Two networks of one merchant: polygon and bsc, each with its own id per test. */
+async function setupTwo() {
+  const [a, b] = loadNetworks({}).map((n) => ({ ...n, id: `t-${randomUUID().slice(0, 8)}` as NetworkId }) as EvmNetwork)
+  const networks = [a!, b!]
+  const app = createApp({ prisma, merchantApi: { prisma, secrets, networks, chains: new Map(), checkoutBaseUrl: 'https://pay.test/m/' } })
+  const m = await createMerchant(prisma, secrets, { name: 'open network vpn' })
+  const call = (method: string, path: string, body?: unknown) =>
+    signedRequest(app, { merchantId: m.merchantId, secret: m.apiSecret, method, path, body, idempotencyKey: method === 'POST' ? randomUUID() : undefined })
+  const plan = await (await call('POST', '/v1/plans', { name: 'VPN', amount: '4.00', currency: 'USD', period: 'monthly', max_charges: 12 })).json()
+  const processor = createMandateProcessor({ prisma, networks, checkoutBaseUrl: 'https://pay.test/m/', log: () => {} })
+  let block = 1n
+  async function created(network: EvmNetwork, checkoutRef: string, terms: Partial<Record<string, string | number>> = {}) {
+    const tx = `0x${randomUUID().replaceAll('-', '')}`
+    const chainId = String(2000 + Number(block))
+    const token = network.tokens.USDT!.address
+    await prisma.chainEvent.create({
+      data: {
+        network: network.id, eventId: `${tx}:0`, blockHash: `0xb${block}`, blockNumber: block++, txHash: tx, kind: 'mandate_created', status: 'final', mandateId: chainId, token,
+        payload: { kind: 'mandate_created', mandateId: chainId, payer: PAYER, token, price: '4000000', capPerPeriod: '8000000', period: 25 * day, maxCycles: 12, expiry: 2_000_000_000, checkoutRef, ...terms },
+      },
+    })
+    return chainId
+  }
+  const open = async () => {
+    const res = await call('POST', '/v1/mandates', { plan_id: plan.plan_id, customer_ref: 'tg_open' })
+    const body = await res.json()
+    return { res, body, ref: (await prisma.mandate.findUniqueOrThrow({ where: { id: body.mandate_id } })).checkoutRef }
+  }
+  return { a: a!, b: b!, call, plan, processor, created, open, merchant: m }
+}
+
+describe('open network: the payer picks it (ADR 0009)', () => {
+  test('without network the link is created with network and token empty', async () => {
+    const s = await setupTwo()
+    const { res, body } = await s.open()
+    expect(res.status).toBe(201)
+    expect(body.network).toBeNull()
+    expect(body.token).toBeNull()
+    const row = await prisma.mandate.findUniqueOrThrow({ where: { id: body.mandate_id } })
+    expect([row.network, row.token, row.expectedPrice, row.expectedCap]).toEqual([null, null, null, null])
+    const got = await (await s.call('GET', `/v1/mandates/${body.mandate_id}`)).json()
+    expect(got.onchain).toBeNull()
+    const bad = await s.call('POST', '/v1/mandates', { plan_id: s.plan.plan_id, customer_ref: 'tg_x', token: 'USDT' })
+    expect((await bad.json()).error.code).toBe('network_required')
+  })
+
+  test('binds on the network the payer signed, with that network frozen tariff', async () => {
+    const s = await setupTwo()
+    const { body, ref } = await s.open()
+    await s.created(s.b, ref)
+    expect(await s.processor.processNetwork(s.b.id)).toEqual({ activated: 1 })
+    const row = await prisma.mandate.findUniqueOrThrow({ where: { id: body.mandate_id } })
+    const offer = await prisma.planPrice.findFirstOrThrow({ where: { planId: s.plan.plan_id, network: s.b.id, token: 'USDT' } })
+    expect(row.status).toBe('active')
+    expect(row.network).toBe(s.b.id)
+    expect(row.token).toBe('USDT')
+    expect(row.expectedPrice!.toFixed(0)).toBe(offer.price.toFixed(0))
+    expect(row.expectedCap!.toFixed(0)).toBe(offer.cap.toFixed(0))
+    const [evt] = await prisma.webhookEvent.findMany({ where: { merchantId: s.merchant.merchantId, type: 'mandate.activated' } })
+    expect(JSON.parse(evt!.body).data.network).toBe('bsc')
+  })
+
+  test('the first network wins; a later mandate on the other network binds nothing', async () => {
+    const s = await setupTwo()
+    const { body, ref } = await s.open()
+    await s.created(s.a, ref)
+    await s.created(s.b, ref)
+    expect(await s.processor.processNetwork(s.a.id)).toEqual({ activated: 1 })
+    expect(await s.processor.processNetwork(s.b.id)).toEqual({ 'not_pending:active': 1 })
+    expect((await prisma.mandate.findUniqueOrThrow({ where: { id: body.mandate_id } })).network).toBe(s.a.id)
+  })
+
+  test('terms off for the signed network bind nothing and leave the link open', async () => {
+    const s = await setupTwo()
+    const { body, ref } = await s.open()
+    await s.created(s.a, ref, { token: '0x000000000000000000000000000000000000dEaD' })
+    await s.created(s.a, ref, { price: '3990000' })
+    await s.created(s.a, ref, { capPerPeriod: '8000001' })
+    expect(await s.processor.processNetwork(s.a.id)).toEqual({ 'terms_mismatch:token': 1, 'terms_mismatch:price': 1, 'terms_mismatch:cap': 1 })
+    const row = await prisma.mandate.findUniqueOrThrow({ where: { id: body.mandate_id } })
+    expect([row.status, row.network]).toEqual(['pending', null])
+  })
+
+  test('the database fills the network only together with binding, once', async () => {
+    const s = await setupTwo()
+    const { body, ref } = await s.open()
+    const id = body.mandate_id
+    const offer = await prisma.planPrice.findFirstOrThrow({ where: { planId: s.plan.plan_id, network: s.a.id } })
+    const fill = { network: s.a.id, token: 'USDT', expectedPrice: offer.price, expectedCap: offer.cap }
+    await expect(run(prisma.mandate.update({ where: { id }, data: fill }))).rejects.toThrow()
+    await expect(run(prisma.mandate.update({ where: { id }, data: { network: s.a.id } }))).rejects.toThrow()
+    await s.created(s.a, ref)
+    await s.processor.processNetwork(s.a.id)
+    await expect(run(prisma.mandate.update({ where: { id }, data: { network: s.b.id } }))).rejects.toThrow()
+    await expect(run(prisma.mandate.update({ where: { id }, data: { expectedCap: offer.price } }))).rejects.toThrow()
+  })
+
+  test('a fixed-network link still binds only on its own network', async () => {
+    const s = await setupTwo()
+    const res = await s.call('POST', '/v1/mandates', { plan_id: s.plan.plan_id, customer_ref: 'tg_fixed', network: 'polygon' })
+    const body = await res.json()
+    expect(body.network).toBe('polygon')
+    const ref = (await prisma.mandate.findUniqueOrThrow({ where: { id: body.mandate_id } })).checkoutRef
+    await s.created(s.b, ref)
+    expect(await s.processor.processNetwork(s.b.id)).toEqual({ no_order: 1 })
   })
 })

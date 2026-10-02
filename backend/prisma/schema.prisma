@@ -317,9 +317,9 @@ model Mandate {
   id                 String    @id
   merchantId         String    @map("merchant_id")
   planId             String    @map("plan_id")
-  /// Internal network id; the API shows the chain.
-  network            String
-  token              String // symbol
+  /// Internal network id; the API shows the chain. Null until bound when the payer picks it (ADR 0009).
+  network            String?
+  token              String? // symbol
   customerRef        String    @map("customer_ref")
   successUrl         String?   @map("success_url")
   metadata           Json
@@ -331,8 +331,9 @@ model Mandate {
   checkoutRef        String    @unique @map("checkout_ref")
   linkExpiresAt      DateTime  @map("link_expires_at")
   /// Terms the on-chain mandate must have, frozen at creation (minimal token units, seconds).
-  expectedPrice      Decimal   @map("expected_price") @db.Decimal(78, 0)
-  expectedCap        Decimal   @map("expected_cap") @db.Decimal(78, 0)
+  /// Null with the network: filled from the plan's frozen tariff of the network the payer signed on.
+  expectedPrice      Decimal?  @map("expected_price") @db.Decimal(78, 0)
+  expectedCap        Decimal?  @map("expected_cap") @db.Decimal(78, 0)
   expectedPeriod     Int       @map("expected_period")
   expectedMaxCycles  Int       @map("expected_max_cycles")
   /// ADR 0008: the plan's retry_days or the override given with the sign_url, fixed at creation.

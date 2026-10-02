@@ -88,13 +88,16 @@ async function api(merchantId: string, method: string, path: string, body?: stri
 }
 
 /** The customer's side of checkout: createMandate with exactly the terms the backend expects. */
-async function sign(mandateId: string) {
+async function sign(mandateId: string, pick?: { chain?: string; token?: string }) {
   const prisma = createPrisma(process.env.DATABASE_URL ?? localDatabaseUrl)
   try {
     const m = await prisma.mandate.findUniqueOrThrow({ where: { id: mandateId } })
     if (m.status !== 'pending') throw new Error(`mandate ${mandateId} is ${m.status}`)
-    const price = await prisma.planPrice.findFirstOrThrow({ where: { planId: m.planId, network: m.network, token: m.token } })
-    const { n, account, fees, pub, wallet } = clients(m.network, testKeys().PAYER_PRIVATE_KEY as Hex)
+    // An open-network link (ADR 0009): the payer's pick, here from the command line.
+    const networkId = m.network ?? networks.find((x) => x.chain === pick?.chain)?.id
+    if (!networkId) throw new Error('this link leaves the network to the payer: sign <mandateId> <bsc|polygon> [USDT|USDC]')
+    const price = await prisma.planPrice.findFirstOrThrow({ where: { planId: m.planId, network: networkId, ...(m.token || pick?.token ? { token: m.token ?? pick!.token } : {}) } })
+    const { n, account, fees, pub, wallet } = clients(networkId, testKeys().PAYER_PRIVATE_KEY as Hex)
     const token = price.tokenAddress as Address
     const amount = BigInt(price.amount.toFixed(0))
     const allowance = await pub.readContract({ address: token, abi: erc20, functionName: 'allowance', args: [account.address, n.mandates!] })
@@ -109,7 +112,7 @@ async function sign(mandateId: string) {
       address: n.mandates!,
       abi: createMandateAbi,
       functionName: 'createMandate',
-      args: [token, BigInt(m.expectedPrice.toFixed(0)), BigInt(m.expectedCap.toFixed(0)), m.expectedPeriod, m.expectedMaxCycles, expiry, m.checkoutRef as Hex],
+      args: [token, BigInt((m.expectedPrice ?? price.price).toFixed(0)), BigInt((m.expectedCap ?? price.cap).toFixed(0)), m.expectedPeriod, m.expectedMaxCycles, expiry, m.checkoutRef as Hex],
       ...fees,
     })
     const r = await pub.waitForTransactionReceipt({ hash: h })
@@ -155,7 +158,7 @@ async function gas(networkId: string, from: string, to: string, amount: string) 
 
 async function main() {
   if (command === 'api' && args[0] && args[1] && args[2]) return api(args[0], args[1], args[2], args[3])
-  if (command === 'sign' && args[0]) return sign(args[0])
+  if (command === 'sign' && args[0]) return sign(args[0], { chain: args[1], token: args[2] })
   if (command === 'receiver') return receiver(Number(args[0] ?? 4000))
   if (command === 'gas' && args.length === 4) return gas(args[0]!, args[1]!.toUpperCase(), args[2]!.toUpperCase(), args[3]!)
   throw new Error('usage: bun run sandbox <api|sign|receiver|gas> ...')

@@ -87,7 +87,7 @@ export async function deployWorld(prisma: DbClient, networkId: string = 'bsc-tes
       if (fund > 0n) await tx(f.token, tokenAbi, 'mint', [payer.address, fund])
       await tx(f.token, tokenAbi, 'approve', [f.mandates, 2n ** 255n])
       const expiry = Math.floor((await chainNow()).getTime() / 1000) + 400 * DAY
-      await tx(f.mandates, mandatesAbi, 'createMandate', [f.token, BigInt(row.expectedPrice.toFixed(0)), BigInt(row.expectedCap.toFixed(0)), row.expectedPeriod, row.expectedMaxCycles, expiry, row.checkoutRef])
+      await tx(f.mandates, mandatesAbi, 'createMandate', [f.token, BigInt(row.expectedPrice!.toFixed(0)), BigInt(row.expectedCap!.toFixed(0)), row.expectedPeriod, row.expectedMaxCycles, expiry, row.checkoutRef])
       await worker()
       const bound = await prisma.mandate.findUniqueOrThrow({ where: { id: md.mandate_id } })
       expect(bound.status).toBe('active')
