@@ -6,6 +6,10 @@ const envSchema = z.object({
   HOST: z.string().min(1).default('127.0.0.1'),
   PORT: z.coerce.number().int().positive().default(3000),
   DATABASE_URL: z.string().min(1),
+  // Where sign_url points (api-spec §3.2); the checkout page is stage 5a.
+  LOPLY_CHECKOUT_URL: z.string().url().default('https://pay.loply.io/m/'),
+  // Stage 2a debugging routes (/internal/...). Off unless asked for, and loopback-only even then.
+  LOPLY_INTERNAL_ROUTES: z.enum(['on', 'off']).default('off'),
   SHUTDOWN_GRACE_SECONDS: z.coerce.number().int().positive().max(60).default(20),
 })
 

@@ -70,6 +70,7 @@ model ChainEvent {
   finalizedAt DateTime?          @map("finalized_at")
   revertedAt  DateTime?          @map("reverted_at")
   ledger      LedgerTransaction?
+  billingDone BillingEventDone?
 
   @@unique([network, eventId, blockHash])
   @@index([network, status, blockNumber])
@@ -117,6 +118,7 @@ model LedgerTransaction {
   chargeIntent    ChargeIntent?  @relation(fields: [chargeIntentId], references: [id], onDelete: Restrict, onUpdate: Restrict)
   treasurySweep   TreasurySweep? @relation(fields: [treasurySweepId], references: [id], onDelete: Restrict, onUpdate: Restrict)
   entries         LedgerEntry[]
+  payout          Payout?
 
   @@map("ledger_transaction")
 }
@@ -136,15 +138,41 @@ model LedgerEntry {
   @@map("ledger_entry")
 }
 
-/// Minimal for stage 4: the ledger needs to know whose money it is. Stage 5 adds API keys and plans.
+/// Created by us from the command line (owner's decision 2026-10-02); self sign-up comes with the
+/// dashboard (stage 7).
 model Merchant {
-  id        String          @id @default(uuid())
-  name      String
-  createdAt DateTime        @default(now()) @map("created_at")
-  accounts  LedgerAccount[]
-  intents   ChargeIntent[]
+  id                     String          @id @default(uuid())
+  name                   String
+  createdAt              DateTime        @default(now()) @map("created_at")
+  /// Where webhooks go; null = none are sent (events are still recorded).
+  webhookUrl             String?         @map("webhook_url")
+  /// ADR 0002: the on-chain period is the plan period minus this, so a late charge never makes the
+  /// next one impossible. Default 5 days.
+  periodToleranceSeconds Int             @default(432000) @map("period_tolerance_seconds")
+  accounts               LedgerAccount[]
+  intents                ChargeIntent[]
+  keys                   MerchantKey[]
+  payouts                Payout[]
+  plans                  Plan[]
+  mandates               Mandate[]
 
   @@map("merchant")
+}
+
+/// A merchant secret by id only: the secret is derived from the master key (src/api/secrets.ts) and
+/// never stored. Up to two live keys per purpose allow rotation without downtime.
+model MerchantKey {
+  id          String    @id
+  merchantId  String    @map("merchant_id")
+  purpose     String // api | webhook
+  /// sha256 of the derived secret, 16 hex: detects a changed master key.
+  fingerprint String
+  createdAt   DateTime  @default(now()) @map("created_at")
+  revokedAt   DateTime? @map("revoked_at")
+  merchant    Merchant  @relation(fields: [merchantId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+
+  @@index([merchantId, purpose])
+  @@map("merchant_key")
 }
 
 /// Written before a charge is sent (keeper, stage 5); the contract echoes `chargeRef` in `Charged`.
@@ -213,4 +241,310 @@ model TreasurySweepCancel {
   sweep     TreasurySweep @relation(fields: [sweepId], references: [id], onDelete: Restrict, onUpdate: Restrict)
 
   @@map("treasury_sweep_cancel")
+}
+
+// ---------------------------------------------------------------------------------------------
+// Merchant API (docs/specs/api-spec.md), stage 5.
+// ---------------------------------------------------------------------------------------------
+
+/// One successful POST per (merchant, Idempotency-Key): a repeat returns the stored answer, the same
+/// key with another request is a 409 (api-spec §1). Written in the transaction of the change itself.
+model IdempotencyRecord {
+  merchantId  String   @map("merchant_id")
+  key         String
+  /// sha256 of method, path and raw body.
+  requestHash String   @map("request_hash")
+  status      Int
+  response    Json
+  createdAt   DateTime @default(now()) @map("created_at")
+
+  @@id([merchantId, key])
+  @@map("idempotency_record")
+}
+
+/// What a merchant sells (api-spec §3.1). Price, period and tariff never change: a new price is a
+/// new plan. Only name and metadata are editable; DELETE archives.
+model Plan {
+  id            String      @id
+  merchantId    String      @map("merchant_id")
+  name          String
+  /// US cents.
+  priceCents    BigInt      @map("price_cents")
+  currency      String      @default("USD")
+  period        String // daily | weekly | monthly | quarterly | yearly | custom
+  /// Nominal seconds (30 days for monthly); the schedule itself follows the calendar.
+  periodSeconds Int         @map("period_seconds")
+  maxCharges    Int?        @map("max_charges")
+  /// ADR 0008: days of retries (every 6 h) after a refused charge, then the mandate is cancelled.
+  retryDays     Int         @default(3) @map("retry_days")
+  feeBearer     String      @map("fee_bearer") // customer | merchant
+  metadata      Json
+  createdAt     DateTime    @default(now()) @map("created_at")
+  archivedAt    DateTime?   @map("archived_at")
+  merchant      Merchant    @relation(fields: [merchantId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  prices        PlanPrice[]
+  mandates      Mandate[]
+
+  @@index([merchantId, createdAt])
+  @@map("plan")
+}
+
+/// The tariff frozen into a plan, per network and token, in minimal token units (ADR 0004).
+model PlanPrice {
+  planId         String  @map("plan_id")
+  /// Internal network id (`bsc-testnet`); the API shows the chain (`bsc`).
+  network        String
+  token          String // symbol: USDT | USDC
+  tokenAddress   String  @map("token_address")
+  decimals       Int
+  price          Decimal @db.Decimal(78, 0)
+  commission     Decimal @db.Decimal(78, 0)
+  transactionFee Decimal @map("transaction_fee") @db.Decimal(78, 0)
+  amount         Decimal @db.Decimal(78, 0)
+  merchantCredit Decimal @map("merchant_credit") @db.Decimal(78, 0)
+  /// Mandate cap the checkout asks for: price × capMultiplierBps / 10000 (ADR 0003).
+  cap            Decimal @db.Decimal(78, 0)
+  plan           Plan    @relation(fields: [planId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+
+  @@id([planId, network, token])
+  @@map("plan_price")
+}
+
+/// A subscription of one customer to one plan, the API's `mandate` (api-spec §3.2). Bound to the
+/// on-chain mandate only after its terms were checked against the plan (mandate-contract-spec §6a,
+/// rules 4-5). Status is state, not money, so it is updated in place; money stays in the ledger.
+model Mandate {
+  id                 String    @id
+  merchantId         String    @map("merchant_id")
+  planId             String    @map("plan_id")
+  /// Internal network id; the API shows the chain.
+  network            String
+  token              String // symbol
+  customerRef        String    @map("customer_ref")
+  successUrl         String?   @map("success_url")
+  metadata           Json
+  /// pending | active | overdue | blocked | cancelled | exhausted | expired
+  status             String
+  /// Secret part of sign_url. The chain sees only checkoutRef = sha256 of it.
+  checkoutToken      String    @unique @map("checkout_token")
+  /// bytes32, lowercase hex with 0x: what the payer's createMandate must carry.
+  checkoutRef        String    @unique @map("checkout_ref")
+  linkExpiresAt      DateTime  @map("link_expires_at")
+  /// Terms the on-chain mandate must have, frozen at creation (minimal token units, seconds).
+  expectedPrice      Decimal   @map("expected_price") @db.Decimal(78, 0)
+  expectedCap        Decimal   @map("expected_cap") @db.Decimal(78, 0)
+  expectedPeriod     Int       @map("expected_period")
+  expectedMaxCycles  Int       @map("expected_max_cycles")
+  /// ADR 0008: the plan's retry_days or the override given with the sign_url, fixed at creation.
+  retryDays          Int       @default(3) @map("retry_days")
+  /// Set on activation.
+  chainMandateId     Decimal?  @map("chain_mandate_id") @db.Decimal(78, 0)
+  payerAddress       String?   @map("payer_address")
+  activatedAt        DateTime? @map("activated_at")
+  /// Calendar anchor (ADR 0007): due time of cycle n = anchor + (n − anchorCycle) periods. Starts at
+  /// the first charge; a payment that succeeds after a refusal moves it to the payment time.
+  billingAnchorAt    DateTime? @map("billing_anchor_at")
+  billingAnchorCycle Int       @default(0) @map("billing_anchor_cycle")
+  /// The first charge's due time (frozen once bound).
+  firstChargeAt      DateTime? @map("first_charge_at")
+  nextChargeAt       DateTime? @map("next_charge_at")
+  chargesDone        Int       @default(0) @map("charges_done")
+  cancelledAt        DateTime? @map("cancelled_at")
+  cancelledBy        String?   @map("cancelled_by") // merchant | payer
+  createdAt          DateTime  @default(now()) @map("created_at")
+  updatedAt          DateTime  @updatedAt @map("updated_at")
+  merchant           Merchant  @relation(fields: [merchantId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  plan               Plan      @relation(fields: [planId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+
+  @@unique([network, chainMandateId])
+  @@index([merchantId, createdAt])
+  @@index([status, nextChargeAt])
+  @@map("mandate")
+}
+
+/// Final chain events the billing processor has acted on (activation, cancellation): one row each.
+model BillingEventDone {
+  chainEventId BigInt     @id @map("chain_event_id")
+  outcome      String
+  createdAt    DateTime   @default(now()) @map("created_at")
+  chainEvent   ChainEvent @relation(fields: [chainEventId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+
+  @@map("billing_event_done")
+}
+
+/// Webhook outbox (webhooks-spec). Written in the same database transaction as the change it
+/// reports, so an event is never lost and never invented. `body` is the exact JSON sent, fixed at
+/// creation: event_id and bytes are the same on every delivery attempt.
+model WebhookEvent {
+  id         String   @id
+  merchantId String   @map("merchant_id")
+  type       String
+  /// One event per fact, e.g. `charge.completed:ch_…`.
+  dedupKey   String   @unique @map("dedup_key")
+  body       String
+  createdAt  DateTime @default(now()) @map("created_at")
+
+  @@index([merchantId, createdAt])
+  @@map("webhook_event")
+}
+
+/// Delivery state of one webhook event (webhooks-spec §5). Created with the event, in its transaction.
+model WebhookDelivery {
+  eventId        String    @id @map("event_id")
+  merchantId     String    @map("merchant_id")
+  /// pending | delivering | delivered | failed | no_endpoint
+  status         String
+  attempts       Int       @default(0)
+  nextAttemptAt  DateTime  @map("next_attempt_at")
+  lastStatusCode Int?      @map("last_status_code")
+  lastError      String?   @map("last_error")
+  deliveredAt    DateTime? @map("delivered_at")
+  updatedAt      DateTime  @updatedAt @map("updated_at")
+
+  @@index([status, nextAttemptAt])
+  @@index([merchantId])
+  @@map("webhook_delivery")
+}
+
+/// Every attempt, append only: shown to the merchant (webhooks-spec §5).
+model WebhookAttempt {
+  id         BigInt   @id @default(autoincrement())
+  eventId    String   @map("event_id")
+  attempt    Int
+  startedAt  DateTime @map("started_at")
+  durationMs Int      @map("duration_ms")
+  statusCode Int?     @map("status_code")
+  error      String?
+
+  @@unique([eventId, attempt])
+  @@map("webhook_attempt")
+}
+
+/// One billing period of a mandate (api-spec §3.3). Created by the scheduler, never by a merchant.
+/// The split is the plan's frozen tariff; a lowered on-chain cap may reduce our fees, never the
+/// merchant's price (ADR 0001 §3, ADR 0002 decision 2).
+model Charge {
+  id             String          @id
+  merchantId     String          @map("merchant_id")
+  mandateId      String          @map("mandate_id")
+  network        String
+  /// 0 = the first charge of the mandate.
+  cycle          Int
+  dueAt          DateTime        @map("due_at")
+  /// scheduled | processing | confirming | aml_pending | completed | failed | blocked | overdue | cancelled
+  status         String
+  /// Customer-side failures so far (system failures do not count, mandate-contract-spec §6a rule 1).
+  failures       Int             @default(0)
+  nextAttemptAt  DateTime?       @map("next_attempt_at")
+  /// The first failure starts the 5-day retry window (ADR 0001 §5).
+  firstFailedAt  DateTime?       @map("first_failed_at")
+  lastReason     String?         @map("last_reason")
+  amount         Decimal         @db.Decimal(78, 0)
+  merchantCredit Decimal         @map("merchant_credit") @db.Decimal(78, 0)
+  commission     Decimal         @db.Decimal(78, 0)
+  transactionFee Decimal         @map("transaction_fee") @db.Decimal(78, 0)
+  /// The credited charge in the ledger, once the final Charged event was posted.
+  ledgerTxId     BigInt?         @unique @map("ledger_tx_id")
+  txHash         String?         @map("tx_hash")
+  completedAt    DateTime?       @map("completed_at")
+  createdAt      DateTime        @default(now()) @map("created_at")
+  updatedAt      DateTime        @updatedAt @map("updated_at")
+  attempts       ChargeAttempt[]
+
+  @@unique([mandateId, cycle])
+  @@index([network, status, nextAttemptAt])
+  @@index([merchantId, createdAt])
+  @@map("charge")
+}
+
+/// One try to charge. A transaction is signed and stored here *before* it is broadcast: after a
+/// crash the keeper re-broadcasts the very same bytes (same hash, same nonce), so a retry can never
+/// become a second charge. One attempt, one charge intent, one chargeRef.
+model ChargeAttempt {
+  id             BigInt    @id @default(autoincrement())
+  chargeId       String    @map("charge_id")
+  network        String
+  /// preview_failed | preparing | signed | sent | mined | failed_onchain | reverted | dropped | abandoned
+  status         String
+  reason         String?
+  chargeIntentId BigInt?   @unique @map("charge_intent_id")
+  chargeRef      String?   @map("charge_ref")
+  amount         Decimal   @db.Decimal(78, 0)
+  nonce          Int?
+  gasLimit       Decimal?  @map("gas_limit") @db.Decimal(78, 0)
+  rawTx          String?   @map("raw_tx")
+  txHash         String?   @unique @map("tx_hash")
+  sentAt         DateTime? @map("sent_at")
+  createdAt      DateTime  @default(now()) @map("created_at")
+  updatedAt      DateTime  @updatedAt @map("updated_at")
+  charge         Charge    @relation(fields: [chargeId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+
+  @@index([network, status])
+  @@map("charge_attempt")
+}
+
+/// Gas the keeper actually paid, from the receipt (ledger-and-aml-spec §2: costs are in the native
+/// coin, another asset; this journal is what the cost reports and the gas alarms read). Append only.
+model GasSpend {
+  id                BigInt   @id @default(autoincrement())
+  network           String
+  txHash            String   @unique @map("tx_hash")
+  purpose           String // charge | payout
+  gasUsed           Decimal  @map("gas_used") @db.Decimal(78, 0)
+  effectiveGasPrice Decimal  @map("effective_gas_price") @db.Decimal(78, 0)
+  /// gasUsed × effectiveGasPrice, wei.
+  feeWei            Decimal  @map("fee_wei") @db.Decimal(78, 0)
+  createdAt         DateTime @default(now()) @map("created_at")
+
+  @@index([network, createdAt])
+  @@map("gas_spend")
+}
+
+/// A person looked at the unexplained charges (`ledger_incident` charge_unmatched) up to this
+/// incident and let the keeper send again (mandate-contract-spec §6a rule 6). Append only.
+model KeeperHaltClear {
+  id          BigInt   @id @default(autoincrement())
+  network     String
+  clearedUpTo BigInt   @map("cleared_up_to")
+  clearedBy   String   @map("cleared_by")
+  reason      String
+  createdAt   DateTime @default(now()) @map("created_at")
+
+  @@index([network, clearedUpTo])
+  @@map("keeper_halt_clear")
+}
+
+/// A merchant's withdrawal (api-spec §3.4). The money is reserved in the ledger when the request is
+/// accepted; the transfer is signed only on an operator's command (owner's decision 2026-10-02) and
+/// stored before it is broadcast; the ledger books it only from the final Transfer on chain.
+model Payout {
+  id             String    @id
+  merchantId     String    @map("merchant_id")
+  idempotencyKey String    @map("idempotency_key")
+  network        String
+  token          String // symbol
+  tokenAddress   String    @map("token_address")
+  asset          String
+  amount         Decimal   @db.Decimal(78, 0)
+  /// Destination, lowercase.
+  address        String
+  /// reserving | requested | rejected | signed | sent | completed | failed
+  status         String
+  reason         String?
+  fromAddress    String?   @map("from_address")
+  nonce          Int?
+  rawTx          String?   @map("raw_tx")
+  txHash         String?   @unique @map("tx_hash")
+  ledgerTxId     BigInt?   @unique @map("ledger_tx_id")
+  sentAt         DateTime? @map("sent_at")
+  completedAt    DateTime? @map("completed_at")
+  createdAt      DateTime  @default(now()) @map("created_at")
+  updatedAt      DateTime  @updatedAt @map("updated_at")
+
+  merchant Merchant           @relation(fields: [merchantId], references: [id], onDelete: Restrict, onUpdate: Restrict, map: "payout_merchant_fkey")
+  ledgerTx LedgerTransaction? @relation(fields: [ledgerTxId], references: [id], onDelete: Restrict, onUpdate: Restrict, map: "payout_ledger_tx_fkey")
+
+  @@unique([merchantId, idempotencyKey])
+  @@index([network, status])
+  @@map("payout")
 }

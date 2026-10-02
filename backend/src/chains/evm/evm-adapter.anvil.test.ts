@@ -235,4 +235,15 @@ describe('refusals', () => {
     const [result] = await createEvmAdapter(dead).previewCharges([{ mandate: ref(1n), amount: PRICE, chargeRef: 'c' }])
     expect(result).toMatchObject({ ok: false, reason: 'ChainUnavailable' })
   })
+
+  test('payerFunds reads balance and allowance to our contract; only configured tokens', async () => {
+    const fresh = accounts.guardian.address // never funded by other tests
+    const before = await createEvmAdapter(network).payerFunds(token, fresh)
+    expect(before).toMatchObject({ balance: 0n, allowance: 0n })
+    const after = await createEvmAdapter(network).payerFunds(token, accounts.payer.address)
+    expect(after.balance).toBeGreaterThan(0n)
+    expect(after.allowance).toBeGreaterThan(0n)
+    await expect(createEvmAdapter(network).payerFunds(mandates, accounts.payer.address)).rejects.toThrow(InvalidMandateRefError)
+  })
 })
+

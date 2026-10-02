@@ -108,6 +108,8 @@ export type ChainEvent =
   | { kind: 'treasury_inflow'; token: Address; from: Address; to: Address; amount: Units }
   /** Tokens left a treasury. Only a planned sweep to our payout address explains it (ledger spec §3.2). */
   | { kind: 'treasury_outflow'; token: Address; from: Address; to: Address; amount: Units }
+  /** Tokens left our payout address. Only a signed payout request explains it (ledger spec §3.2). */
+  | { kind: 'payout_outflow'; token: Address; from: Address; to: Address; amount: Units }
 
 export type Observed = {
   network: NetworkId
@@ -122,6 +124,8 @@ export interface ChainAdapter {
   readonly network: NetworkId
   getMandate(ref: MandateRef): Promise<MandateState | null>
   previewCharges(reqs: ChargeRequest[]): Promise<ChargePreview[]>
+  /** The payer's token balance and allowance to our contract, read at one block. Free. */
+  payerFunds(token: Address, payer: Address): Promise<{ balance: Units; allowance: Units; blockNumber: bigint }>
 
   // Confirmation service. Every method throws ChainUnavailableError rather than answer partially.
   tip(): Promise<ChainTip>

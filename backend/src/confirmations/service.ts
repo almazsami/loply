@@ -353,7 +353,7 @@ function row(o: Observed, status: 'seen' | 'final'): Prisma.ChainEventCreateMany
     attribution: e.kind === 'treasury_inflow' ? 'unattributed' : null,
     mandateId: 'mandateId' in e ? toDbUnits(e.mandateId) : null,
     token: 'token' in e ? e.token : null,
-    amount: e.kind === 'charged' || e.kind === 'treasury_inflow' || e.kind === 'treasury_outflow' ? toDbUnits(e.amount) : null,
+    amount: e.kind === 'charged' || e.kind === 'treasury_inflow' || e.kind === 'treasury_outflow' || e.kind === 'payout_outflow' ? toDbUnits(e.amount) : null,
     payload: json(e),
   }
 }

@@ -129,3 +129,33 @@ export const erc20TransferEventAbi = {
     { name: 'value', type: 'uint256', indexed: false },
   ],
 } as const
+
+/** ERC-20 reads for the payer's funds (api-spec §3.2 `onchain`). */
+export const erc20ReadAbi = [
+  { type: 'function', name: 'balanceOf', stateMutability: 'view', inputs: [{ name: 'owner', type: 'address' }], outputs: [{ type: 'uint256' }] },
+  {
+    type: 'function',
+    name: 'allowance',
+    stateMutability: 'view',
+    inputs: [
+      { name: 'owner', type: 'address' },
+      { name: 'spender', type: 'address' },
+    ],
+    outputs: [{ type: 'uint256' }],
+  },
+] as const
+
+/** The keeper's only call (ADR 0002): one mandate per batch for now; failures emit ChargeFailed. */
+export const loplyMandatesKeeperAbi = [
+  {
+    type: 'function',
+    name: 'chargeBatch',
+    stateMutability: 'nonpayable',
+    inputs: [
+      { name: 'ids', type: 'uint256[]' },
+      { name: 'amounts', type: 'uint256[]' },
+      { name: 'chargeRefs', type: 'bytes32[]' },
+    ],
+    outputs: [{ name: 'succeeded', type: 'uint256' }],
+  },
+] as const

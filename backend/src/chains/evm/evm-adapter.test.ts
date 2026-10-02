@@ -19,6 +19,7 @@ const network: EvmNetwork = validateNetwork({
   treasuries: [],
   payouts: [],
   tokens: {},
+  tariff: { commissionPpm: 5_000, transactionFeeCents: 10, capMultiplierBps: 20_000 },
 })
 
 /** A node that answers previewCharge with whatever the test says. */

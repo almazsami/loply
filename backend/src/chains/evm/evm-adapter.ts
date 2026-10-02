@@ -13,7 +13,7 @@ import {
   type MandateState,
 } from '../adapter'
 import type { EvmNetwork, TokenSymbol } from '../networks'
-import { loplyMandatesReadAbi, mandateStatus } from './abi'
+import { erc20ReadAbi, loplyMandatesReadAbi, mandateStatus } from './abi'
 import { createEvmReader } from './evm-reader'
 
 const maxUint256 = 2n ** 256n - 1n
@@ -53,7 +53,9 @@ export function createEvmAdapter(network: EvmNetwork, client?: PublicClient, wit
   async function pinnedBlock() {
     await ensureChain()
     try {
-      return await rpc.getBlockNumber()
+      // No cache: viem keeps the block number for 4 s by default, and a free check on a 4-second-old
+      // state can pass a charge the chain then refuses (gas burnt) or miss a top-up.
+      return await rpc.getBlockNumber({ cacheTime: 0 })
     } catch (error) {
       throw new ChainUnavailableError(`${network.id}: no RPC answered`, { cause: error })
     }
@@ -130,6 +132,24 @@ export function createEvmAdapter(network: EvmNetwork, client?: PublicClient, wit
         expiry: m.expiry,
         blockNumber,
       } satisfies MandateState
+    },
+
+    async payerFunds(token, payer) {
+      if (network.mandates === null) throw new InvalidMandateRefError(`${network.id}: no mandates contract configured`)
+      // Only our configured tokens: an arbitrary contract could answer anything.
+      if (!Object.values(network.tokens).some((t) => t && t.address === getAddress(token))) {
+        throw new InvalidMandateRefError(`${network.id}: not a configured token`)
+      }
+      const blockNumber = await pinnedBlock()
+      try {
+        const [balance, allowance] = await Promise.all([
+          rpc.readContract({ address: token, abi: erc20ReadAbi, functionName: 'balanceOf', args: [payer], blockNumber }),
+          rpc.readContract({ address: token, abi: erc20ReadAbi, functionName: 'allowance', args: [payer, network.mandates], blockNumber }),
+        ])
+        return { balance, allowance, blockNumber }
+      } catch (error) {
+        throw new ChainUnavailableError(`${network.id}: token read failed`, { cause: error })
+      }
     },
 
     async previewCharges(reqs) {

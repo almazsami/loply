@@ -1,6 +1,8 @@
 import type { EvmNetwork } from '../chains/networks'
 import type { DbClient } from '../db'
 import { Prisma } from '../generated/prisma/client'
+import { formatUnits } from '../billing/pricing'
+import { recordEvent } from '../webhooks/outbox'
 import { type AccountRef, type Side, accounts, assetOf } from './accounts'
 
 /**
@@ -55,7 +57,7 @@ export class LedgerStateError extends Error {
 }
 
 /** Kinds that move money on our addresses. The rest are status, not money. */
-const MONEY_KINDS = ['charged', 'treasury_inflow', 'treasury_outflow'] as const
+const MONEY_KINDS = ['charged', 'treasury_inflow', 'treasury_outflow', 'payout_outflow'] as const
 
 export function isUniqueViolation(error: unknown): boolean {
   return error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002'
@@ -118,12 +120,13 @@ export function createLedger(options: LedgerOptions) {
     return n
   }
 
-  async function createChargeIntent(input: ChargeIntentInput) {
+  /** `db`: the keeper writes the intent in the same transaction as its charge attempt. */
+  async function createChargeIntent(input: ChargeIntentInput, db: Tx | DbClient = prisma) {
     for (const key of ['mandateId', 'amount', 'merchantCredit', 'commission', 'transactionFee'] as const) {
       if (typeof input[key] !== 'bigint') throw new TypeError(`${key} must be a bigint`)
     }
     if (!/^0x[0-9a-fA-F]{64}$/.test(input.chargeRef)) throw new RangeError('chargeRef must be bytes32 hex')
-    return prisma.chargeIntent.create({
+    return db.chargeIntent.create({
       data: {
         network: input.network,
         chargeRef: input.chargeRef.toLowerCase(),
@@ -198,6 +201,7 @@ export function createLedger(options: LedgerOptions) {
           return 'suspense' as const
         }
         if (e.kind === 'treasury_outflow') return outflow(tx, e, asset, amount)
+        if (e.kind === 'payout_outflow') return payoutOutflow(tx, e, asset, amount)
         await park(tx, e, asset, amount, 'treasury_inflow', {})
         return 'suspense' as const
       }, txOptions)
@@ -261,6 +265,67 @@ export function createLedger(options: LedgerOptions) {
     await tx.ledgerIncident.createMany({ data: [{ network: e.network, kind: 'unexplained_outflow', chainEventId: e.id, details }], skipDuplicates: true })
     await tx.chainHalt.createMany({ data: [{ network: e.network, reason: 'unexplained_outflow', details }], skipDuplicates: true })
     log({ level: 'alert', event: 'halted', reason: 'unexplained_outflow', network: e.network, chainEventId: e.id.toString() })
+    return 'suspense'
+  }
+
+  /**
+   * Tokens left our payout address (spec §3.2). Booked as the merchant's withdrawal only when it is
+   * the very transaction we signed for an open payout, to its address, token and amount:
+   * payout_reserved → chain:payout. Anything else halts the network, as for a treasury.
+   */
+  async function payoutOutflow(tx: Tx, e: Event, asset: string, amount: bigint): Promise<'posted' | 'suspense'> {
+    const t = e.payload as { from?: string; to?: string }
+    const from = (t.from ?? '').toLowerCase()
+    const to = (t.to ?? '').toLowerCase()
+    const p = await tx.payout.findFirst({ where: { network: e.network, txHash: e.txHash.toLowerCase(), status: { in: ['signed', 'sent'] }, ledgerTxId: null } })
+    const matches =
+      p !== null &&
+      p.asset === asset &&
+      p.tokenAddress === (e.token ?? '').toLowerCase() &&
+      p.address === to &&
+      p.fromAddress === from &&
+      BigInt(p.amount.toFixed(0)) === amount
+    if (p && matches) {
+      const posting = await writePosting(tx, {
+        idempotencyKey: `chain_event:${e.id}`,
+        kind: 'payout',
+        asset,
+        chainEventId: e.id,
+        details: { payoutId: p.id, merchantId: p.merchantId },
+        lines: [
+          { account: accounts.payoutReserved(p.merchantId, asset), side: 'D', amount },
+          { account: accounts.payout(asset), side: 'C', amount },
+        ],
+      })
+      const done = await tx.payout.update({ where: { id: p.id }, data: { status: 'completed', ledgerTxId: posting.id, completedAt: new Date() } })
+      const decimals = (Object.values(network(e.network).tokens).find((x) => x?.address.toLowerCase() === p.tokenAddress)?.decimals ?? 0)
+      await recordEvent(tx, {
+        merchantId: p.merchantId,
+        type: 'payout.completed',
+        dedupKey: `payout.completed:${p.id}`,
+        data: payoutData(done, decimals, (network(e.network) as { chain?: string }).chain ?? e.network),
+      })
+      return 'posted'
+    }
+    const details = { reason: p ? 'payout_mismatch' : 'no_payout', chainEventId: e.id.toString(), txHash: e.txHash }
+    const payout = accounts.payout(asset)
+    const have = (await lockBalances(tx, [payout])).get(payout.code)!
+    if (amount <= have) {
+      await writePosting(tx, {
+        idempotencyKey: `chain_event:${e.id}`,
+        kind: 'unexplained_outflow',
+        asset,
+        chainEventId: e.id,
+        details,
+        lines: [
+          { account: accounts.unexplainedOutflow(asset), side: 'D', amount },
+          { account: payout, side: 'C', amount },
+        ],
+      })
+    }
+    await tx.ledgerIncident.createMany({ data: [{ network: e.network, kind: 'unexplained_outflow', chainEventId: e.id, details }], skipDuplicates: true })
+    await tx.chainHalt.createMany({ data: [{ network: e.network, reason: 'unexplained_outflow', details }], skipDuplicates: true })
+    log({ level: 'alert', event: 'halted', reason: 'unexplained_payout_outflow', network: e.network, chainEventId: e.id.toString() })
     return 'suspense'
   }
 
@@ -350,7 +415,7 @@ export function createLedger(options: LedgerOptions) {
           report.suspense++
           log({ level: 'alert', event: 'suspense', network: networkId, chainEventId: e.id.toString(), kind: e.kind })
           // An unexplained outflow halted the network: nothing after it moves until a person looks.
-          if (e.kind === 'treasury_outflow') {
+          if (e.kind === 'treasury_outflow' || e.kind === 'payout_outflow') {
             report.halted = true
             return report
           }
@@ -537,3 +602,19 @@ export function createLedger(options: LedgerOptions) {
 }
 
 export type Ledger = ReturnType<typeof createLedger>
+
+/** A payout as the API and its webhooks show it (api-spec §3.4); `chain` is the API's network name. */
+export function payoutData(p: Prisma.PayoutGetPayload<object>, decimals: number, chain: string) {
+  return {
+    payout_id: p.id,
+    status: p.status,
+    network: chain,
+    token: p.token,
+    amount: formatUnits(BigInt(p.amount.toFixed(0)), decimals),
+    address: p.address,
+    tx_hash: p.txHash,
+    failure_reason: p.status === 'failed' || p.status === 'rejected' ? p.reason : null,
+    created_at: p.createdAt.toISOString(),
+    completed_at: p.completedAt?.toISOString() ?? null,
+  }
+}

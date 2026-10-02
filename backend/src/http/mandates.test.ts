@@ -41,6 +41,7 @@ function appWith(adapter: Partial<ChainAdapter>, exposeInternal = true) {
     blockAt: unused,
     events: unused,
     verify: unused,
+    payerFunds: unused,
     getMandate: async (r) => {
       calls.push('getMandate')
       return adapter.getMandate ? adapter.getMandate(r) : mandate
@@ -51,7 +52,7 @@ function appWith(adapter: Partial<ChainAdapter>, exposeInternal = true) {
     },
   }
   const app = createApp({ prisma: db, chains: new Map([['bsc-testnet', { adapter: full, network }]]), exposeInternal })
-  return { get: (path: string) => app.request(path), calls }
+  return { get: (path: string) => app.request(path), calls, app }
 }
 
 const url = (query = '') => `/internal/chain/mandates/${ref}${query}`
@@ -130,4 +131,11 @@ test('a node on the wrong chain is 503, never data', async () => {
   }).get(url())
   expect(res.status).toBe(503)
   expect((await res.json()).error.code).toBe('CHAIN_MISCONFIGURED')
+})
+
+test('internal routes answer only requests addressed to a loopback name (DNS rebinding)', async () => {
+  const { app } = appWith({})
+  expect((await app.request('http://evil.example/internal/chain/mandates/x')).status).toBe(403)
+  expect((await app.request('http://127.0.0.1:3000/internal/chain/mandates/x')).status).not.toBe(403)
+  expect((await app.request('http://localhost/internal/chain/mandates/x')).status).not.toBe(403)
 })
