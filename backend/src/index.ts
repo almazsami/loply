@@ -8,7 +8,7 @@ const app = createApp({
   prisma: runtime.prisma,
   chains: runtime.chains,
   exposeInternal: isLoopbackHost(runtime.env.HOST),
-  merchantApi: runtime.secrets ? { prisma: runtime.prisma, secrets: runtime.secrets, networks: [...runtime.chains.values()].map((c) => c.network) } : undefined,
+  merchantApi: runtime.secrets ? { prisma: runtime.prisma, secrets: runtime.secrets, networks: [...runtime.chains.values()].map((c) => c.network), chains: runtime.chains, checkoutBaseUrl: runtime.env.LOPLY_CHECKOUT_URL } : undefined,
 })
 
 const server = Bun.serve({

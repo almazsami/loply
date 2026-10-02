@@ -129,3 +129,18 @@ export const erc20TransferEventAbi = {
     { name: 'value', type: 'uint256', indexed: false },
   ],
 } as const
+
+/** ERC-20 reads for the payer's funds (api-spec §3.2 `onchain`). */
+export const erc20ReadAbi = [
+  { type: 'function', name: 'balanceOf', stateMutability: 'view', inputs: [{ name: 'owner', type: 'address' }], outputs: [{ type: 'uint256' }] },
+  {
+    type: 'function',
+    name: 'allowance',
+    stateMutability: 'view',
+    inputs: [
+      { name: 'owner', type: 'address' },
+      { name: 'spender', type: 'address' },
+    ],
+    outputs: [{ type: 'uint256' }],
+  },
+] as const

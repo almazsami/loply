@@ -122,6 +122,8 @@ export interface ChainAdapter {
   readonly network: NetworkId
   getMandate(ref: MandateRef): Promise<MandateState | null>
   previewCharges(reqs: ChargeRequest[]): Promise<ChargePreview[]>
+  /** The payer's token balance and allowance to our contract, read at one block. Free. */
+  payerFunds(token: Address, payer: Address): Promise<{ balance: Units; allowance: Units; blockNumber: bigint }>
 
   // Confirmation service. Every method throws ChainUnavailableError rather than answer partially.
   tip(): Promise<ChainTip>

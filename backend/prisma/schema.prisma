@@ -70,6 +70,7 @@ model ChainEvent {
   finalizedAt DateTime?          @map("finalized_at")
   revertedAt  DateTime?          @map("reverted_at")
   ledger      LedgerTransaction?
+  billingDone BillingEventDone?
 
   @@unique([network, eventId, blockHash])
   @@index([network, status, blockNumber])
@@ -151,6 +152,7 @@ model Merchant {
   intents                ChargeIntent[]
   keys                   MerchantKey[]
   plans                  Plan[]
+  mandates               Mandate[]
 
   @@map("merchant")
 }
@@ -277,6 +279,7 @@ model Plan {
   archivedAt    DateTime?   @map("archived_at")
   merchant      Merchant    @relation(fields: [merchantId], references: [id], onDelete: Restrict, onUpdate: Restrict)
   prices        PlanPrice[]
+  mandates      Mandate[]
 
   @@index([merchantId, createdAt])
   @@map("plan")
@@ -301,4 +304,76 @@ model PlanPrice {
 
   @@id([planId, network, token])
   @@map("plan_price")
+}
+
+/// A subscription of one customer to one plan, the API's `mandate` (api-spec §3.2). Bound to the
+/// on-chain mandate only after its terms were checked against the plan (mandate-contract-spec §6a,
+/// rules 4-5). Status is state, not money, so it is updated in place; money stays in the ledger.
+model Mandate {
+  id                String    @id
+  merchantId        String    @map("merchant_id")
+  planId            String    @map("plan_id")
+  /// Internal network id; the API shows the chain.
+  network           String
+  token             String // symbol
+  customerRef       String    @map("customer_ref")
+  successUrl        String?   @map("success_url")
+  metadata          Json
+  /// pending | active | overdue | cancelled | exhausted | expired
+  status            String
+  /// Secret part of sign_url. The chain sees only checkoutRef = sha256 of it.
+  checkoutToken     String    @unique @map("checkout_token")
+  /// bytes32, lowercase hex with 0x: what the payer's createMandate must carry.
+  checkoutRef       String    @unique @map("checkout_ref")
+  linkExpiresAt     DateTime  @map("link_expires_at")
+  /// Terms the on-chain mandate must have, frozen at creation (minimal token units, seconds).
+  expectedPrice     Decimal   @map("expected_price") @db.Decimal(78, 0)
+  expectedCap       Decimal   @map("expected_cap") @db.Decimal(78, 0)
+  expectedPeriod    Int       @map("expected_period")
+  expectedMaxCycles Int       @map("expected_max_cycles")
+  /// Set on activation.
+  chainMandateId    Decimal?  @map("chain_mandate_id") @db.Decimal(78, 0)
+  payerAddress      String?   @map("payer_address")
+  activatedAt       DateTime? @map("activated_at")
+  /// The first charge's due time: every later due time is computed from it (src/billing/periods.ts).
+  firstChargeAt     DateTime? @map("first_charge_at")
+  nextChargeAt      DateTime? @map("next_charge_at")
+  chargesDone       Int       @default(0) @map("charges_done")
+  cancelledAt       DateTime? @map("cancelled_at")
+  cancelledBy       String?   @map("cancelled_by") // merchant | payer
+  createdAt         DateTime  @default(now()) @map("created_at")
+  updatedAt         DateTime  @updatedAt @map("updated_at")
+  merchant          Merchant  @relation(fields: [merchantId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  plan              Plan      @relation(fields: [planId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+
+  @@unique([network, chainMandateId])
+  @@index([merchantId, createdAt])
+  @@index([status, nextChargeAt])
+  @@map("mandate")
+}
+
+/// Final chain events the billing processor has acted on (activation, cancellation): one row each.
+model BillingEventDone {
+  chainEventId BigInt     @id @map("chain_event_id")
+  outcome      String
+  createdAt    DateTime   @default(now()) @map("created_at")
+  chainEvent   ChainEvent @relation(fields: [chainEventId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+
+  @@map("billing_event_done")
+}
+
+/// Webhook outbox (webhooks-spec). Written in the same database transaction as the change it
+/// reports, so an event is never lost and never invented. `body` is the exact JSON sent, fixed at
+/// creation: event_id and bytes are the same on every delivery attempt.
+model WebhookEvent {
+  id         String   @id
+  merchantId String   @map("merchant_id")
+  type       String
+  /// One event per fact, e.g. `charge.completed:ch_…`.
+  dedupKey   String   @unique @map("dedup_key")
+  body       String
+  createdAt  DateTime @default(now()) @map("created_at")
+
+  @@index([merchantId, createdAt])
+  @@map("webhook_event")
 }

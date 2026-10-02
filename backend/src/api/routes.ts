@@ -1,9 +1,11 @@
 import { Hono } from 'hono'
 
+import type { ChainAdapter } from '../chains/adapter'
 import type { EvmNetwork } from '../chains/networks'
 import type { DbClient } from '../db'
 import { merchantAuth, type AuthVariables } from './auth'
 import { ApiError, sendError } from './errors'
+import { createMandateRoutes } from './mandates'
 import { createPlanRoutes } from './plans'
 import type { Secrets } from './secrets'
 
@@ -12,8 +14,14 @@ export type MerchantApiOptions = {
   secrets: Secrets
   /** Enabled networks; the API names them by chain (api-spec §3.1). */
   networks: EvmNetwork[]
+  /** Free chain reads for live mandate state; a network without an adapter shows `onchain: null`. */
+  chains?: Map<string, { adapter: ChainAdapter }>
+  /** sign_url = this + token (api-spec §3.2). The checkout page itself is stage 5a. */
+  checkoutBaseUrl?: string
   now?: () => number
 }
+
+export const defaultCheckoutBaseUrl = 'https://pay.loply.io/m/'
 
 export type ApiEnv = { Variables: AuthVariables }
 
@@ -28,6 +36,10 @@ export function createMerchantApi(opts: MerchantApiOptions) {
   })
 
   api.route('/plans', createPlanRoutes(opts))
+  api.route(
+    '/mandates',
+    createMandateRoutes({ ...opts, chains: opts.chains ?? new Map(), checkoutBaseUrl: opts.checkoutBaseUrl ?? defaultCheckoutBaseUrl }),
+  )
 
   api.onError((error, c) => {
     if (error instanceof ApiError) return sendError(c, error)
