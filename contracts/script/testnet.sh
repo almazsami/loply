@@ -94,9 +94,10 @@ case "$action" in
     echo "Simulating..."
     env "${key_env[@]}" forge script script/TestCharge.s.sol --sig "$sig" --rpc-url "$rpc" --quiet
     echo "Broadcasting..."
-    # x2 gas: the contract reverts with OutOfGas() when too little gas is left for the transfer
-    # (anti-griefing, spec §5), and forge's estimate lands just under that reserve (seen 2026-09-29).
-    env "${key_env[@]}" forge script script/TestCharge.s.sol --sig "$sig" --rpc-url "$rpc" --broadcast --slow --quiet --gas-estimate-multiplier 200 ${gas_args[@]+"${gas_args[@]}"}
+    # x3 gas: the contract reverts with OutOfGas() unless 100k gas is left right before the token
+    # transfer (TRANSFER_GAS_RESERVE, spec §5). x2 was not enough for a first charge on Amoy
+    # (2026-10-01: limit 144k, 82k left at the transfer). The keeper sizes it as estimate + reserve.
+    env "${key_env[@]}" forge script script/TestCharge.s.sol --sig "$sig" --rpc-url "$rpc" --broadcast --slow --quiet --gas-estimate-multiplier 300 ${gas_args[@]+"${gas_args[@]}"}
     tx=$(jq -r '.transactions[-1].hash' "broadcast/TestCharge.s.sol/$chain_id/${sig%()}-latest.json" 2>/dev/null || true)
     echo "Sent: $tx"; [[ -n "$explorer" && -n "$tx" ]] && echo "  $explorer/tx/$tx" || true
     ;;
