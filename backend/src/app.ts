@@ -43,6 +43,14 @@ export function createApp({ prisma, chains = new Map(), exposeInternal = false, 
   if (merchantApi) app.route('/v1', createMerchantApi(merchantApi))
 
   if (exposeInternal) {
+    // Security review stage 3, #9: a proxy next to the backend, or a page that rebinds its domain
+    // to 127.0.0.1, must not reach these routes. Only requests addressed to the loopback name pass.
+    app.use('/internal/*', async (c, next) => {
+      // Bun builds the request URL from the Host header, so this is the name the client asked for.
+      const host = new URL(c.req.url).hostname.replace(/^\[|\]$/g, '')
+      if (!isLoopbackHost(host)) return c.json({ error: { code: 'FORBIDDEN', message: 'Internal routes answer loopback hosts only' } }, 403)
+      await next()
+    })
     app.route('/internal/chain/mandates', createInternalMandateRoutes(chains))
   }
 

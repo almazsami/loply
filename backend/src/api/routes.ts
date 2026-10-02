@@ -10,6 +10,7 @@ import { createMandateRoutes } from './mandates'
 import { createPayoutRoutes } from './payouts'
 import { createPlanRoutes } from './plans'
 import type { Secrets } from './secrets'
+import { createNetworkRoutes, rateLimit } from './service'
 import { createWebhookRoutes } from './webhooks'
 
 export type MerchantApiOptions = {
@@ -24,6 +25,8 @@ export type MerchantApiOptions = {
   now?: () => number
   /** Testnet: webhooks may go to http://127.0.0.1 (a local receiver). Never on mainnet. */
   testnet?: boolean
+  /** api-spec §5; tests lower or raise them. */
+  rateLimits?: { perMinute?: number; createsPerMinute?: number }
 }
 
 export const defaultCheckoutBaseUrl = 'https://pay.loply.io/m/'
@@ -34,6 +37,7 @@ export type ApiEnv = { Variables: AuthVariables }
 export function createMerchantApi(opts: MerchantApiOptions) {
   const api = new Hono<ApiEnv>()
   api.use(merchantAuth(opts))
+  api.use(rateLimit({ now: opts.now ? () => opts.now!() * 1000 : undefined, ...opts.rateLimits }))
 
   api.get('/ping', async (c) => {
     const merchant = await opts.prisma.merchant.findUniqueOrThrow({ where: { id: c.get('merchantId') } })
@@ -48,6 +52,7 @@ export function createMerchantApi(opts: MerchantApiOptions) {
 
   api.route('/charges', createChargeRoutes(opts))
   api.route('/', createPayoutRoutes(opts))
+  api.route('/', createNetworkRoutes(opts))
   api.route('/webhooks', createWebhookRoutes({ ...opts, testnet: opts.testnet ?? false }))
 
   api.onError((error, c) => {

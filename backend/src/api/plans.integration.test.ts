@@ -14,7 +14,8 @@ afterAll(() => prisma.$disconnect())
 
 const secrets = createSecrets(randomBytes(32).toString('base64'))
 const networks = loadNetworks({}) // polygon-amoy, bsc-testnet: config only, no RPC is called
-const app = createApp({ prisma, merchantApi: { prisma, secrets, networks } })
+// One merchant makes more than 10 creations a minute in some tests: limits are tested elsewhere.
+const app = createApp({ prisma, merchantApi: { prisma, secrets, networks, rateLimits: { createsPerMinute: 1000 } } })
 
 async function client() {
   const m = await createMerchant(prisma, secrets, { name: 'plans test vpn' })

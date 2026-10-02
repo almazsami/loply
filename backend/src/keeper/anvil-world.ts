@@ -50,7 +50,7 @@ export async function deployWorld(prisma: DbClient, networkId: string = 'bsc-tes
     const network = f.network
     const adapter = createEvmAdapter(network)
     const chains = new Map([[network.id, { adapter, network }]])
-    const app = createApp({ prisma, merchantApi: { prisma, secrets, networks: [network], chains, checkoutBaseUrl: 'https://pay.test/m/', testnet: true } })
+    const app = createApp({ prisma, merchantApi: { prisma, secrets, networks: [network], chains, checkoutBaseUrl: 'https://pay.test/m/', testnet: true, rateLimits: { createsPerMinute: 1000 } } })
     const m = await createMerchant(prisma, secrets, { name: 'keeper test vpn' })
     const call = async (method: string, path: string, body?: unknown) =>
       (await signedRequest(app, { merchantId: m.merchantId, secret: m.apiSecret, method, path, body, idempotencyKey: method === 'POST' ? randomUUID() : undefined })).json()
