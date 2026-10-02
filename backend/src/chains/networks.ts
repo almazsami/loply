@@ -197,15 +197,17 @@ const catalog: Record<NetworkId, Omit<EvmNetwork, 'rpcUrls'> & { defaultRpcUrls:
       'https://polygon-amoy.drpc.org',
       'https://rpc-amoy.polygon.technology',
     ],
-    // Our deployment of 2026-09-28, contracts/deployments/polygon-amoy.json. Same addresses as on
-    // BSC testnet: same deployer, same nonces.
-    mandates: '0x671c297D970e37d12214bF7723b7892c544732d0',
-    startBlock: 48781737n,
+    // Version 2 (createMandateWithSig, ADR 0005) of 2026-10-02, contracts/deployments/polygon-amoy.json.
+    // Version 1 (0x671c…32d0, block 48781737) is in contracts/deployments/v1/; its mandates are never
+    // charged by this config (mandate.contract_address).
+    mandates: '0xc69e66dc48ff14f9C40d48A18e78bbeE0bF9fdCF',
+    startBlock: 49130299n,
     treasuries: ['0x40e2Ccc53eCc3C2f61E628A01031143774B0af20'],
     // Test payout key of 2026-10-01 (~/.loply/testnet.env, PAYOUT_ADDRESS).
     payouts: ['0x3039D4Cb7De36d92D7290A1C2B201EDF11374816'],
     tokens: {
-      USDT: { address: '0xFdB1590f1E35D1243f1d62E63b6997bfcB471021', decimals: 6 },
+      // TestUSD v2 with a USDT0-style permit (salt domain); domain read back on chain 2026-10-02.
+      USDT: { address: '0x4d024Ca252c85eDC9512A2e33107cdd7abF307B2', decimals: 6, permit: { name: 'Loply Test USD (worthless)', version: '1', domain: 'salt' } },
     },
   },
 }
