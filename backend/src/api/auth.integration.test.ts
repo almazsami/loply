@@ -12,7 +12,7 @@ const prisma = createPrisma(Bun.env.DATABASE_URL!)
 afterAll(() => prisma.$disconnect())
 
 const secrets = createSecrets(randomBytes(32).toString('base64'))
-const app = createApp({ prisma, merchantApi: { prisma, secrets } })
+const app = createApp({ prisma, merchantApi: { prisma, secrets, networks: [] } })
 
 async function merchant() {
   return createMerchant(prisma, secrets, { name: 'auth test vpn' })
@@ -72,7 +72,7 @@ describe('merchant API authentication', () => {
     expect((await signedRequest(app, { merchantId: m.merchantId, secret: m.apiSecret, path: '/v1/ping' })).status).toBe(401)
 
     const n = await merchant()
-    const otherMaster = createApp({ prisma, merchantApi: { prisma, secrets: createSecrets(randomBytes(32).toString('base64')) } })
+    const otherMaster = createApp({ prisma, merchantApi: { prisma, secrets: createSecrets(randomBytes(32).toString('base64')), networks: [] } })
     expect((await signedRequest(otherMaster, { merchantId: n.merchantId, secret: n.apiSecret, path: '/v1/ping' })).status).toBe(401)
   })
 

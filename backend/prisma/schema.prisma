@@ -139,17 +139,18 @@ model LedgerEntry {
 /// Created by us from the command line (owner's decision 2026-10-02); self sign-up comes with the
 /// dashboard (stage 7).
 model Merchant {
-  id                     String           @id @default(uuid())
+  id                     String          @id @default(uuid())
   name                   String
-  createdAt              DateTime         @default(now()) @map("created_at")
+  createdAt              DateTime        @default(now()) @map("created_at")
   /// Where webhooks go; null = none are sent (events are still recorded).
-  webhookUrl             String?          @map("webhook_url")
+  webhookUrl             String?         @map("webhook_url")
   /// ADR 0002: the on-chain period is the plan period minus this, so a late charge never makes the
   /// next one impossible. Default 5 days.
-  periodToleranceSeconds Int              @default(432000) @map("period_tolerance_seconds")
+  periodToleranceSeconds Int             @default(432000) @map("period_tolerance_seconds")
   accounts               LedgerAccount[]
   intents                ChargeIntent[]
   keys                   MerchantKey[]
+  plans                  Plan[]
 
   @@map("merchant")
 }
@@ -236,4 +237,68 @@ model TreasurySweepCancel {
   sweep     TreasurySweep @relation(fields: [sweepId], references: [id], onDelete: Restrict, onUpdate: Restrict)
 
   @@map("treasury_sweep_cancel")
+}
+
+// ---------------------------------------------------------------------------------------------
+// Merchant API (docs/specs/api-spec.md), stage 5.
+// ---------------------------------------------------------------------------------------------
+
+/// One successful POST per (merchant, Idempotency-Key): a repeat returns the stored answer, the same
+/// key with another request is a 409 (api-spec §1). Written in the transaction of the change itself.
+model IdempotencyRecord {
+  merchantId  String   @map("merchant_id")
+  key         String
+  /// sha256 of method, path and raw body.
+  requestHash String   @map("request_hash")
+  status      Int
+  response    Json
+  createdAt   DateTime @default(now()) @map("created_at")
+
+  @@id([merchantId, key])
+  @@map("idempotency_record")
+}
+
+/// What a merchant sells (api-spec §3.1). Price, period and tariff never change: a new price is a
+/// new plan. Only name and metadata are editable; DELETE archives.
+model Plan {
+  id            String      @id
+  merchantId    String      @map("merchant_id")
+  name          String
+  /// US cents.
+  priceCents    BigInt      @map("price_cents")
+  currency      String      @default("USD")
+  period        String // daily | weekly | monthly | quarterly | yearly | custom
+  /// Nominal seconds (30 days for monthly); the schedule itself follows the calendar.
+  periodSeconds Int         @map("period_seconds")
+  maxCharges    Int?        @map("max_charges")
+  feeBearer     String      @map("fee_bearer") // customer | merchant
+  metadata      Json
+  createdAt     DateTime    @default(now()) @map("created_at")
+  archivedAt    DateTime?   @map("archived_at")
+  merchant      Merchant    @relation(fields: [merchantId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  prices        PlanPrice[]
+
+  @@index([merchantId, createdAt])
+  @@map("plan")
+}
+
+/// The tariff frozen into a plan, per network and token, in minimal token units (ADR 0004).
+model PlanPrice {
+  planId         String  @map("plan_id")
+  /// Internal network id (`bsc-testnet`); the API shows the chain (`bsc`).
+  network        String
+  token          String // symbol: USDT | USDC
+  tokenAddress   String  @map("token_address")
+  decimals       Int
+  price          Decimal @db.Decimal(78, 0)
+  commission     Decimal @db.Decimal(78, 0)
+  transactionFee Decimal @map("transaction_fee") @db.Decimal(78, 0)
+  amount         Decimal @db.Decimal(78, 0)
+  merchantCredit Decimal @map("merchant_credit") @db.Decimal(78, 0)
+  /// Mandate cap the checkout asks for: price × capMultiplierBps / 10000 (ADR 0003).
+  cap            Decimal @db.Decimal(78, 0)
+  plan           Plan    @relation(fields: [planId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+
+  @@id([planId, network, token])
+  @@map("plan_price")
 }

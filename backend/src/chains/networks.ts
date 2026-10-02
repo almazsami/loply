@@ -20,6 +20,23 @@ export type TokenConfig = {
   decimals: number
 }
 
+/**
+ * Tariff of one network, ADR 0004: `commission` = price × commissionPpm / 1e6, rounded up to a whole
+ * cent (owner's decision 2026-10-02); `transaction_fee` a fixed amount per charge. Integers only.
+ * A plan freezes the tariff it was created with (api-spec §3.1): editing this changes new plans only.
+ */
+export type Tariff = {
+  /** Parts per million of the price: 5000 = 0.5 %. */
+  commissionPpm: number
+  /** Fixed fee per charge, in US cents. Not a "network fee" and never called one (ADR 0004). */
+  transactionFeeCents: number
+  /** Mandate cap = price × this / 10000; mirrors `capMultiplierBps` of the contract (ADR 0003). */
+  capMultiplierBps: number
+}
+
+/** ADR 0004: 0.5 % + $0.10 on every network; cap two prices (ADR 0003). */
+const standardTariff: Tariff = { commissionPpm: 5_000, transactionFeeCents: 10, capMultiplierBps: 20_000 }
+
 export type EvmNetwork = {
   id: NetworkId
   chain: Chain
@@ -45,6 +62,7 @@ export type EvmNetwork = {
   /** Our payout addresses. A sweep from a treasury may only go here (ledger-and-aml-spec §3.2). */
   payouts: readonly Address[]
   tokens: Partial<Record<TokenSymbol, TokenConfig>>
+  tariff: Tariff
 }
 
 const catalog: Record<NetworkId, Omit<EvmNetwork, 'rpcUrls'> & { defaultRpcUrls: string[] }> = {
@@ -55,6 +73,7 @@ const catalog: Record<NetworkId, Omit<EvmNetwork, 'rpcUrls'> & { defaultRpcUrls:
     testnet: false,
     finality: 'finalized_tag',
     confirmQuorum: 2,
+    tariff: standardTariff,
     // Only one free provider serves eth_getLogs without a key (2026-09-29: bnbchain dataseeds answer
     // "limit exceeded" even for 10 blocks; drpc free, zan, blastapi, meowrpc refuse or rate-limit).
     // Mainnet therefore needs RPC_URLS_BSC with a second provider and refuses to start without it.
@@ -76,6 +95,7 @@ const catalog: Record<NetworkId, Omit<EvmNetwork, 'rpcUrls'> & { defaultRpcUrls:
     testnet: false,
     finality: 'finalized_tag',
     confirmQuorum: 2,
+    tariff: standardTariff,
     // Two independent providers at least: finality is decided only when they agree (evm-reader.ts).
     // Checked 2026-09-29: both answer chain 137 and agree on `finalized`. Not used: polygon-rpc.com
     // ("API key disabled"); 1rpc.io/matic (its `finalized` was ~1840 blocks, about an hour, behind -
@@ -99,6 +119,7 @@ const catalog: Record<NetworkId, Omit<EvmNetwork, 'rpcUrls'> & { defaultRpcUrls:
     testnet: true,
     finality: 'finalized_tag',
     confirmQuorum: 1,
+    tariff: standardTariff,
     defaultRpcUrls: ['https://bsc-testnet-rpc.publicnode.com', 'https://data-seed-prebsc-1-s1.bnbchain.org:8545'],
     // Our deployment of 2026-09-28, contracts/deployments/bsc-testnet.json.
     mandates: '0x671c297D970e37d12214bF7723b7892c544732d0',
@@ -118,6 +139,7 @@ const catalog: Record<NetworkId, Omit<EvmNetwork, 'rpcUrls'> & { defaultRpcUrls:
     testnet: true,
     finality: 'finalized_tag',
     confirmQuorum: 1,
+    tariff: standardTariff,
     // rpc-amoy.polygon.technology failed its TLS handshake on 2026-09-28; kept as a fallback.
     defaultRpcUrls: [
       'https://polygon-amoy-bor-rpc.publicnode.com',
@@ -216,6 +238,16 @@ export function validateNetwork(network: EvmNetwork): EvmNetwork {
       throw new NetworkConfigError(`${network.id} ${symbol}: decimals must be an integer 0..36`)
     }
     tokens[symbol] = { ...token, address: checkedAddress(`${network.id} ${symbol}`, token.address) }
+  }
+  const t = network.tariff
+  if (!Number.isInteger(t.commissionPpm) || t.commissionPpm < 0 || t.commissionPpm >= 1_000_000) {
+    throw new NetworkConfigError(`${network.id}: commissionPpm must be an integer 0..999999`)
+  }
+  if (!Number.isInteger(t.transactionFeeCents) || t.transactionFeeCents < 0) {
+    throw new NetworkConfigError(`${network.id}: transactionFeeCents must be a non-negative integer`)
+  }
+  if (!Number.isInteger(t.capMultiplierBps) || t.capMultiplierBps < 10_000 || t.capMultiplierBps > 50_000) {
+    throw new NetworkConfigError(`${network.id}: capMultiplierBps must be 10000..50000, as in the contract`)
   }
   return {
     ...network,

@@ -103,6 +103,7 @@ describe('validateNetwork', () => {
     treasuries: [],
     payouts: [],
     tokens: {},
+    tariff: { commissionPpm: 5_000, transactionFeeCents: 10, capMultiplierBps: 20_000 },
   }
   const usdt = '0xc2132D05D31c914a87C6611C10748AEb04B58e8F' as const
 
@@ -121,5 +122,14 @@ describe('validateNetwork', () => {
 
   test.each([-1, 6.5, 37, Number.NaN])('rejects decimals=%p', (decimals) => {
     expect(() => validateNetwork({ ...base, tokens: { USDT: { address: usdt, decimals } } })).toThrow('decimals')
+  })
+
+  test('rejects a tariff the contract or integer money cannot honour', () => {
+    const t = base.tariff
+    expect(() => validateNetwork({ ...base, tariff: { ...t, commissionPpm: 0.5 } })).toThrow('commissionPpm')
+    expect(() => validateNetwork({ ...base, tariff: { ...t, commissionPpm: 1_000_000 } })).toThrow('commissionPpm')
+    expect(() => validateNetwork({ ...base, tariff: { ...t, transactionFeeCents: -1 } })).toThrow('transactionFeeCents')
+    expect(() => validateNetwork({ ...base, tariff: { ...t, capMultiplierBps: 9_999 } })).toThrow('capMultiplierBps')
+    expect(() => validateNetwork({ ...base, tariff: { ...t, capMultiplierBps: 50_001 } })).toThrow('capMultiplierBps')
   })
 })

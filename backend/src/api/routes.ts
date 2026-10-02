@@ -1,13 +1,17 @@
 import { Hono } from 'hono'
 
+import type { EvmNetwork } from '../chains/networks'
 import type { DbClient } from '../db'
 import { merchantAuth, type AuthVariables } from './auth'
 import { ApiError, sendError } from './errors'
+import { createPlanRoutes } from './plans'
 import type { Secrets } from './secrets'
 
 export type MerchantApiOptions = {
   prisma: DbClient
   secrets: Secrets
+  /** Enabled networks; the API names them by chain (api-spec §3.1). */
+  networks: EvmNetwork[]
   now?: () => number
 }
 
@@ -22,6 +26,8 @@ export function createMerchantApi(opts: MerchantApiOptions) {
     const merchant = await opts.prisma.merchant.findUniqueOrThrow({ where: { id: c.get('merchantId') } })
     return c.json({ ok: true, merchant_id: merchant.id, name: merchant.name })
   })
+
+  api.route('/plans', createPlanRoutes(opts))
 
   api.onError((error, c) => {
     if (error instanceof ApiError) return sendError(c, error)
