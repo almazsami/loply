@@ -11,7 +11,7 @@ import type { Prisma } from '../generated/prisma/client'
  * address prefix, and never the last six characters (the cancel fallback, ADR 0005).
  */
 
-type MandateRow = Prisma.MandateGetPayload<{ include: { plan: { include: { prices: true } }; merchant: true } }>
+export type MandateRow = Prisma.MandateGetPayload<{ include: { plan: { include: { prices: true } }; merchant: true } }>
 type PriceRow = MandateRow['plan']['prices'][number]
 
 /** Expiry margin over the whole plan: the binding requires (max_charges || 12) periods (billing). */
@@ -103,6 +103,7 @@ export async function pageView(prisma: DbClient, m: MandateRow, networks: EvmNet
     ? await prisma.charge.findMany({ where: { mandateId: m.id, status: 'completed' }, orderBy: { cycle: 'asc' }, take: 120 })
     : []
   const boundPrice = bound ? m.plan.prices.find((p) => p.network === m.network && p.token === m.token) : undefined
+  const [sponsored] = await prisma.sponsoredTx.findMany({ where: { mandateId: m.id }, orderBy: { id: 'desc' }, take: 1 })
   return {
     status,
     merchant: { name: m.merchant.name },
@@ -134,6 +135,8 @@ export async function pageView(prisma: DbClient, m: MandateRow, networks: EvmNet
           cancelled_by: m.cancelledBy,
         }
       : null,
+    /** The latest gas we pay for this link (ADR 0005): the page polls it after sending a signature. */
+    sponsored: sponsored ? { kind: sponsored.kind, status: sponsored.status, reason: sponsored.reason, tx_hash: sponsored.txHash } : null,
     success_url: m.successUrl,
   }
 }

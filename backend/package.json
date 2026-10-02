@@ -20,6 +20,7 @@
     "keeper": "bun run prisma:generate >/dev/null && bun src/keeper/run.ts",
     "worker": "bun run prisma:generate >/dev/null && bun src/worker/run.ts",
     "payouts": "bun run prisma:generate >/dev/null && bun src/payouts/cli.ts",
+    "sponsor": "bun run prisma:generate >/dev/null && bun src/checkout/sponsor-run.ts",
     "sandbox": "bun run prisma:generate >/dev/null && bun src/sandbox/cli.ts"
   },
   "dependencies": {

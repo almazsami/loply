@@ -35,6 +35,8 @@ export type CheckoutChain = {
    * price, in wei, or a revert reason when createMandate would fail (the free dry run, §5).
    */
   payerGas(payer: Address, terms: Terms, needsApprove: boolean): Promise<{ wei: bigint } | { revert: string }>
+  /** A contract wallet (or an EIP-7702 account): its signature is judged by the dry run, not by recovery. */
+  hasCode(address: Address): Promise<boolean>
 }
 
 export function rpcClient(network: EvmNetwork): PublicClient {
@@ -82,6 +84,11 @@ export function createCheckoutChain(network: EvmNetwork, client: PublicClient = 
       }
       const price = await client.getGasPrice()
       return { wei: gas * price }
+    },
+
+    async hasCode(address) {
+      const code = await client.getCode({ address })
+      return code !== undefined && code !== '0x'
     },
   }
 }

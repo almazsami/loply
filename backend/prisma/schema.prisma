@@ -153,6 +153,7 @@ model Merchant {
   intents                ChargeIntent[]
   keys                   MerchantKey[]
   payouts                Payout[]
+  sponsored              SponsoredTx[]
   plans                  Plan[]
   mandates               Mandate[]
 
@@ -314,51 +315,52 @@ model PlanPrice {
 /// on-chain mandate only after its terms were checked against the plan (mandate-contract-spec §6a,
 /// rules 4-5). Status is state, not money, so it is updated in place; money stays in the ledger.
 model Mandate {
-  id                 String    @id
-  merchantId         String    @map("merchant_id")
-  planId             String    @map("plan_id")
+  id                 String        @id
+  merchantId         String        @map("merchant_id")
+  planId             String        @map("plan_id")
   /// Internal network id; the API shows the chain. Null until bound when the payer picks it (ADR 0009).
   network            String?
   token              String? // symbol
-  customerRef        String    @map("customer_ref")
-  successUrl         String?   @map("success_url")
+  customerRef        String        @map("customer_ref")
+  successUrl         String?       @map("success_url")
   metadata           Json
   /// pending | active | overdue | blocked | cancelled | exhausted | expired
   status             String
   /// Secret part of sign_url. The chain sees only checkoutRef = sha256 of it.
-  checkoutToken      String    @unique @map("checkout_token")
+  checkoutToken      String        @unique @map("checkout_token")
   /// bytes32, lowercase hex with 0x: what the payer's createMandate must carry.
-  checkoutRef        String    @unique @map("checkout_ref")
-  linkExpiresAt      DateTime  @map("link_expires_at")
+  checkoutRef        String        @unique @map("checkout_ref")
+  linkExpiresAt      DateTime      @map("link_expires_at")
   /// Terms the on-chain mandate must have, frozen at creation (minimal token units, seconds).
   /// Null with the network: filled from the plan's frozen tariff of the network the payer signed on.
-  expectedPrice      Decimal?  @map("expected_price") @db.Decimal(78, 0)
-  expectedCap        Decimal?  @map("expected_cap") @db.Decimal(78, 0)
-  expectedPeriod     Int       @map("expected_period")
-  expectedMaxCycles  Int       @map("expected_max_cycles")
+  expectedPrice      Decimal?      @map("expected_price") @db.Decimal(78, 0)
+  expectedCap        Decimal?      @map("expected_cap") @db.Decimal(78, 0)
+  expectedPeriod     Int           @map("expected_period")
+  expectedMaxCycles  Int           @map("expected_max_cycles")
   /// ADR 0008: the plan's retry_days or the override given with the sign_url, fixed at creation.
-  retryDays          Int       @default(3) @map("retry_days")
+  retryDays          Int           @default(3) @map("retry_days")
   /// Set on activation.
-  chainMandateId     Decimal?  @map("chain_mandate_id") @db.Decimal(78, 0)
+  chainMandateId     Decimal?      @map("chain_mandate_id") @db.Decimal(78, 0)
   /// The mandates contract it was bound on, lowercase. A redeploy starts ids from 1 again, so the id
   /// alone names nothing; the keeper charges only mandates of the contract it is configured for.
-  contractAddress    String?   @map("contract_address")
-  payerAddress       String?   @map("payer_address")
-  activatedAt        DateTime? @map("activated_at")
+  contractAddress    String?       @map("contract_address")
+  payerAddress       String?       @map("payer_address")
+  activatedAt        DateTime?     @map("activated_at")
   /// Calendar anchor (ADR 0007): due time of cycle n = anchor + (n − anchorCycle) periods. Starts at
   /// the first charge; a payment that succeeds after a refusal moves it to the payment time.
-  billingAnchorAt    DateTime? @map("billing_anchor_at")
-  billingAnchorCycle Int       @default(0) @map("billing_anchor_cycle")
+  billingAnchorAt    DateTime?     @map("billing_anchor_at")
+  billingAnchorCycle Int           @default(0) @map("billing_anchor_cycle")
   /// The first charge's due time (frozen once bound).
-  firstChargeAt      DateTime? @map("first_charge_at")
-  nextChargeAt       DateTime? @map("next_charge_at")
-  chargesDone        Int       @default(0) @map("charges_done")
-  cancelledAt        DateTime? @map("cancelled_at")
-  cancelledBy        String?   @map("cancelled_by") // merchant | payer
-  createdAt          DateTime  @default(now()) @map("created_at")
-  updatedAt          DateTime  @updatedAt @map("updated_at")
-  merchant           Merchant  @relation(fields: [merchantId], references: [id], onDelete: Restrict, onUpdate: Restrict)
-  plan               Plan      @relation(fields: [planId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  firstChargeAt      DateTime?     @map("first_charge_at")
+  nextChargeAt       DateTime?     @map("next_charge_at")
+  chargesDone        Int           @default(0) @map("charges_done")
+  cancelledAt        DateTime?     @map("cancelled_at")
+  cancelledBy        String?       @map("cancelled_by") // merchant | payer
+  createdAt          DateTime      @default(now()) @map("created_at")
+  updatedAt          DateTime      @updatedAt @map("updated_at")
+  merchant           Merchant      @relation(fields: [merchantId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  plan               Plan          @relation(fields: [planId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  sponsored          SponsoredTx[]
 
   @@unique([network, contractAddress, chainMandateId])
   @@index([merchantId, createdAt])
@@ -493,7 +495,7 @@ model GasSpend {
   id                BigInt   @id @default(autoincrement())
   network           String
   txHash            String   @unique @map("tx_hash")
-  purpose           String // charge | payout
+  purpose           String // charge | payout | sponsor_mandate | gas_grant
   gasUsed           Decimal  @map("gas_used") @db.Decimal(78, 0)
   effectiveGasPrice Decimal  @map("effective_gas_price") @db.Decimal(78, 0)
   /// gasUsed × effectiveGasPrice, wei.
@@ -551,4 +553,43 @@ model Payout {
   @@unique([merchantId, idempotencyKey])
   @@index([network, status])
   @@map("payout")
+}
+
+/// Gas we pay for a payer at checkout (ADR 0005): a mandate the payer signed and we send (Polygon),
+/// or a small native top-up so the payer can sign themselves (BNB). Requested by the public API,
+/// re-checked, signed and sent only by the sponsor process, which alone holds the sponsor key. The
+/// signed bytes are stored before broadcast, like the keeper's: a crash re-sends the same bytes.
+model SponsoredTx {
+  id          BigInt    @id @default(autoincrement())
+  mandateId   String    @map("mandate_id")
+  merchantId  String    @map("merchant_id")
+  network     String
+  kind        String // sponsor_mandate | gas_grant
+  /// 1..3 for a mandate; a gas grant is once per link (ADR 0005).
+  attempt     Int
+  /// Lowercase.
+  payer       String
+  /// What the payer signed (terms, nonce, deadline, signature, permit). Never logged.
+  request     Json
+  /// requested | signed | sent | mined | reverted | rejected
+  status      String
+  reason      String?
+  /// Native coin sent to the payer (gas_grant), wei.
+  valueWei    Decimal?  @map("value_wei") @db.Decimal(78, 0)
+  fromAddress String?   @map("from_address")
+  nonce       Int?
+  gasLimit    Decimal?  @map("gas_limit") @db.Decimal(78, 0)
+  rawTx       String?   @map("raw_tx")
+  txHash      String?   @unique @map("tx_hash")
+  sentAt      DateTime? @map("sent_at")
+  createdAt   DateTime  @default(now()) @map("created_at")
+  updatedAt   DateTime  @updatedAt @map("updated_at")
+
+  mandate  Mandate  @relation(fields: [mandateId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  merchant Merchant @relation(fields: [merchantId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+
+  @@unique([mandateId, kind, attempt])
+  @@index([network, status])
+  @@index([network, kind, createdAt])
+  @@map("sponsored_tx")
 }

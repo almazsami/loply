@@ -6,8 +6,10 @@ import { z } from 'zod'
 import { formatUnits } from '../billing/pricing'
 import type { EvmNetwork } from '../chains/networks'
 import type { DbClient } from '../db'
+import { Prisma } from '../generated/prisma/client'
 import type { CheckoutChain, Terms } from './chain'
 import { findByToken, offersOf, offerView, pageView, visibleStatus } from './page'
+import { requestSponsoredMandate, SponsorRefusal, sponsorSchema } from './sponsor-request'
 
 /**
  * The payer's side (docs/specs/checkout.md): public, no API key. The link token is the only
@@ -108,8 +110,46 @@ export function createCheckoutRoutes(opts: CheckoutOptions) {
     })
   })
 
+  /** Polygon (ADR 0005): the payer signed, we send. Records a request; the sponsor process sends it. */
+  routes.post('/:token/sponsor', async (c) => {
+    const m = await findByToken(prisma, c.req.param('token'))
+    if (!m) return notFound(c)
+    const parsed = sponsorSchema.safeParse(await c.req.json().catch(() => null))
+    if (!parsed.success) return c.json({ error: { code: 'invalid_request', message: 'The signed mandate is malformed' } }, 400)
+    try {
+      const row = await requestSponsoredMandate(opts, m, parsed.data, now())
+      return c.json({ status: row.status, attempt: row.attempt }, 202)
+    } catch (error) {
+      if (error instanceof SponsorRefusal) return c.json({ error: { code: error.code, message: refusalText[error.code] ?? error.code } }, error.status)
+      if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002') return c.json({ error: { code: 'in_progress', message: refusalText.in_progress } }, 409)
+      throw error
+    }
+  })
+
   routes.notFound((c) => notFound(c))
   return routes
+}
+
+/** What the page can show the payer; codes stay stable for the page's own translations. */
+const refusalText: Record<string, string> = {
+  not_pending: 'This link is not waiting for a signature',
+  offer_not_available: 'This network and token are not offered for this link',
+  not_sponsored_here: 'On this network the wallet sends the transaction itself',
+  network_paused: 'Payments on this network are paused; try again later',
+  bad_deadline: 'The signature is too old or too long-lived; sign again',
+  bad_expiry: 'The signed mandate does not last as long as the plan; sign again',
+  bad_permit_deadline: 'The token permission is too old or too long-lived; sign again',
+  bad_signature: 'The signature does not match the wallet',
+  stale_nonce: 'The signature was made for an older state of the wallet; sign again',
+  insufficient_balance: 'The wallet does not hold enough for the first payment',
+  permit_not_supported: 'This token takes no permission by signature here',
+  permit_too_small: 'The token permission is smaller than one payment',
+  allowance_required: 'The wallet has not allowed the payment yet',
+  in_progress: 'The previous signature is still being sent',
+  already_sent: 'This subscription is already being set up',
+  too_many_attempts: 'Too many attempts for this link; ask the merchant for a new one',
+  daily_limit: 'Too many sign-ups today; try again tomorrow or pay the network fee yourself',
+  chain_unavailable: 'The network does not answer; try again in a minute',
 }
 
 function notFound(c: Context) {
