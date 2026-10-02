@@ -2,16 +2,21 @@
 pragma solidity 0.8.37;
 
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
+import {IERC20Permit} from "@openzeppelin/contracts/token/ERC20/extensions/IERC20Permit.sol";
 import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
 import {Ownable, Ownable2Step} from "@openzeppelin/contracts/access/Ownable2Step.sol";
 import {Pausable} from "@openzeppelin/contracts/utils/Pausable.sol";
 import {ReentrancyGuardTransient} from "@openzeppelin/contracts/utils/ReentrancyGuardTransient.sol";
+import {Nonces} from "@openzeppelin/contracts/utils/Nonces.sol";
+import {EIP712} from "@openzeppelin/contracts/utils/cryptography/EIP712.sol";
+import {ECDSA} from "@openzeppelin/contracts/utils/cryptography/ECDSA.sol";
+import {SignatureChecker} from "@openzeppelin/contracts/utils/cryptography/SignatureChecker.sol";
 
 /// @title LoplyMandates
 /// @notice Stores payer mandates for recurring stablecoin charges and executes them.
 ///         Funds always go to `treasury`; the keeper can only charge within a mandate.
-/// @dev Spec: docs/specs/mandate-contract-spec.md (draft 3). Decisions: ADR 0001, ADR 0002, ADR 0003.
-contract LoplyMandates is Ownable2Step, Pausable, ReentrancyGuardTransient {
+/// @dev Spec: docs/specs/mandate-contract-spec.md (draft 4). Decisions: ADR 0001, ADR 0002, ADR 0003, ADR 0005.
+contract LoplyMandates is Ownable2Step, Pausable, ReentrancyGuardTransient, EIP712, Nonces {
     using SafeERC20 for IERC20;
 
     /// @dev Exhaustion and expiry are conditions checked on charge, not statuses: the last cycle stays open
@@ -57,6 +62,30 @@ contract LoplyMandates is Ownable2Step, Pausable, ReentrancyGuardTransient {
         uint40 expiry;
         uint16 maxCycles; // 0 = unlimited
     }
+
+    /// @notice Terms of a mandate, as the payer signs them for createMandateWithSig.
+    struct MandateTerms {
+        address token;
+        uint256 price;
+        uint256 capPerPeriod;
+        uint32 period;
+        uint16 maxCycles;
+        uint40 expiry;
+        bytes32 checkoutRef;
+    }
+
+    /// @notice An EIP-2612 permit of `token` for this contract; v == 0 means "no permit, allowance exists".
+    struct PermitSig {
+        uint256 value;
+        uint256 deadline;
+        uint8 v;
+        bytes32 r;
+        bytes32 s;
+    }
+
+    bytes32 public constant MANDATE_AUTHORIZATION_TYPEHASH = keccak256(
+        "MandateAuthorization(address payer,address token,uint256 price,uint256 capPerPeriod,uint32 period,uint16 maxCycles,uint40 expiry,bytes32 checkoutRef,uint256 nonce,uint256 deadline)"
+    );
 
     uint256 public constant MIN_PERIOD = 1 days;
     uint256 public constant MAX_BATCH = 50;
@@ -141,13 +170,19 @@ contract LoplyMandates is Ownable2Step, Pausable, ReentrancyGuardTransient {
     error NoPendingTreasury();
     error TimelockNotElapsed();
     error RenounceDisabled();
+    error SignatureExpired();
+    error InvalidSignature();
+    error InsufficientAllowance();
 
     modifier onlyKeeper() {
         if (msg.sender != keeper) revert NotKeeper();
         _;
     }
 
-    constructor(address admin, address keeper_, address guardian_, address treasury_) Ownable(admin) {
+    constructor(address admin, address keeper_, address guardian_, address treasury_)
+        Ownable(admin)
+        EIP712("LoplyMandates", "1")
+    {
         if (keeper_ == address(0) || guardian_ == address(0)) revert ZeroAddress();
         _checkTreasury(treasury_);
         keeper = keeper_;
@@ -173,6 +208,61 @@ contract LoplyMandates is Ownable2Step, Pausable, ReentrancyGuardTransient {
         uint40 expiry,
         bytes32 checkoutRef
     ) external whenNotPaused nonReentrant returns (uint256 mandateId) {
+        return _create(msg.sender, token, price, capPerPeriod, period, maxCycles, expiry, checkoutRef);
+    }
+
+    /// @notice Creates a mandate the payer signed off-chain (EIP-712), so that someone else pays the gas
+    ///         (ADR 0005: we do on Polygon). Anyone may submit it: the signature fixes every term, and a
+    ///         nonce makes it single-use. An optional EIP-2612 permit gives the allowance in the same
+    ///         transaction; it runs in try/catch because anyone can submit a permit first, after which
+    ///         ours fails while the allowance is already there. The mandate is only created if the
+    ///         allowance covers one price: a sponsored mandate that can never be charged is burnt gas.
+    function createMandateWithSig(
+        address payer,
+        MandateTerms calldata terms,
+        uint256 nonce,
+        uint256 deadline,
+        bytes calldata signature,
+        PermitSig calldata permit
+    ) external whenNotPaused nonReentrant returns (uint256 mandateId) {
+        if (block.timestamp > deadline) revert SignatureExpired();
+        // Every field of MandateTerms is static, so encoding the struct gives exactly the words of its
+        // fields in order, as EIP-712 hashStruct wants (pinned by a test against a field-by-field hash).
+        bytes32 digest =
+            _hashTypedDataV4(keccak256(abi.encode(MANDATE_AUTHORIZATION_TYPEHASH, payer, terms, nonce, deadline)));
+        if (!_isValidPayerSignature(payer, digest, signature)) revert InvalidSignature();
+        _useCheckedNonce(payer, nonce);
+
+        // Checks and the mandate first: the token is called only once it is known to be whitelisted.
+        mandateId = _create(
+            payer,
+            terms.token,
+            terms.price,
+            terms.capPerPeriod,
+            terms.period,
+            terms.maxCycles,
+            terms.expiry,
+            terms.checkoutRef
+        );
+        if (permit.v != 0) {
+            try IERC20Permit(terms.token)
+                .permit(payer, address(this), permit.value, permit.deadline, permit.v, permit.r, permit.s) {}
+                catch {}
+        }
+        if (IERC20(terms.token).allowance(payer, address(this)) < terms.price) revert InsufficientAllowance();
+    }
+
+    /// @dev Shared by both ways of creating a mandate; the checks mirror spec §4.
+    function _create(
+        address payer,
+        address token,
+        uint256 price,
+        uint256 capPerPeriod,
+        uint32 period,
+        uint16 maxCycles,
+        uint40 expiry,
+        bytes32 checkoutRef
+    ) private returns (uint256 mandateId) {
         if (!tokenAllowed[token]) revert TokenNotAllowed();
         if (price == 0 || price > type(uint96).max) revert InvalidPrice();
         if (capPerPeriod < price || capPerPeriod > _maxCap(price)) revert InvalidCap();
@@ -181,7 +271,7 @@ contract LoplyMandates is Ownable2Step, Pausable, ReentrancyGuardTransient {
 
         mandateId = ++mandateCount;
         _mandates[mandateId] = Mandate({
-            payer: msg.sender,
+            payer: payer,
             // forge-lint: disable-next-line(unsafe-typecast) bounded by _maxCap
             capPerPeriod: uint96(capPerPeriod),
             token: token,
@@ -196,7 +286,7 @@ contract LoplyMandates is Ownable2Step, Pausable, ReentrancyGuardTransient {
             maxCycles: maxCycles
         });
 
-        emit MandateCreated(mandateId, msg.sender, token, price, capPerPeriod, period, maxCycles, expiry, checkoutRef);
+        emit MandateCreated(mandateId, payer, token, price, capPerPeriod, period, maxCycles, expiry, checkoutRef);
     }
 
     /// @notice Terminally cancels a mandate. Works while paused.
@@ -448,6 +538,18 @@ contract LoplyMandates is Ownable2Step, Pausable, ReentrancyGuardTransient {
         if (m.status == MandateStatus.None) revert MandateNotFound();
         if (m.payer != msg.sender) revert NotPayer();
         if (m.status != MandateStatus.Active) revert MandateNotActive();
+    }
+
+    /// @dev The account's own key is always accepted, also for an EOA delegated under EIP-7702 (it has
+    ///      code, and its delegate may not implement EIP-1271). Contract wallets answer via EIP-1271.
+    function _isValidPayerSignature(address payer, bytes32 digest, bytes calldata signature)
+        private
+        view
+        returns (bool)
+    {
+        (address recovered, ECDSA.RecoverError err,) = ECDSA.tryRecoverCalldata(digest, signature);
+        if (err == ECDSA.RecoverError.NoError && recovered == payer) return true;
+        return payer.code.length != 0 && SignatureChecker.isValidERC1271SignatureNowCalldata(payer, digest, signature);
     }
 
     function _checkTreasury(address treasury_) private view {

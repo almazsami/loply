@@ -44,6 +44,22 @@ M_ALL = [
  ("preview skips allowance", "if (token.allowance(m.payer, address(this)) < amount) return (false, Reason.InsufficientAllowance);", ""),
  ("batch miscounts", "                ++succeeded;", "                succeeded += 2;"),
  ("no re-propose cancel event", "if (replaced != address(0)) emit TreasuryProposalCancelled(replaced);", ""),
+ # --- createMandateWithSig (ADR 0005) ---
+ ("sig: no deadline check", "if (block.timestamp > deadline) revert SignatureExpired();", ""),
+ ("sig: deadline off-by-one", "if (block.timestamp > deadline) revert SignatureExpired();", "if (block.timestamp >= deadline) revert SignatureExpired();"),
+ ("sig: signature not checked", "if (!_isValidPayerSignature(payer, digest, signature)) revert InvalidSignature();", ""),
+ ("sig: nonce not used", "        _useCheckedNonce(payer, nonce);\n", ""),
+ ("sig: nonce not in digest", "abi.encode(MANDATE_AUTHORIZATION_TYPEHASH, payer, terms, nonce, deadline)", "abi.encode(MANDATE_AUTHORIZATION_TYPEHASH, payer, terms, deadline)"),
+ ("sig: payer not in digest", "abi.encode(MANDATE_AUTHORIZATION_TYPEHASH, payer, terms, nonce, deadline)", "abi.encode(MANDATE_AUTHORIZATION_TYPEHASH, terms, nonce, deadline)"),
+ ("sig: no allowance check", "if (IERC20(terms.token).allowance(payer, address(this)) < terms.price) revert InsufficientAllowance();", ""),
+ ("sig: allowance off-by-one", "allowance(payer, address(this)) < terms.price)", "allowance(payer, address(this)) <= terms.price)"),
+ ("sig: permit failure reverts", "                catch {}", "                catch { revert InvalidSignature(); }"),
+ ("sig: permit skipped", "        if (permit.v != 0) {", "        if (false) {"),
+ ("sig: payer is relayer", "            payer,\n            terms.token,", "            msg.sender,\n            terms.token,"),
+ ("sig: not pausable", "    ) external whenNotPaused nonReentrant returns (uint256 mandateId) {\n        if (block.timestamp > deadline)", "    ) external nonReentrant returns (uint256 mandateId) {\n        if (block.timestamp > deadline)"),
+ ("sig: no 1271 fallback", "return payer.code.length != 0 && SignatureChecker", "return false && SignatureChecker"),
+ ("sig: 1271 only for contracts", "if (err == ECDSA.RecoverError.NoError && recovered == payer) return true;", "if (payer.code.length == 0 && err == ECDSA.RecoverError.NoError && recovered == payer) return true;"),
+ ("sig: recover error ignored", "if (err == ECDSA.RecoverError.NoError && recovered == payer) return true;", "if (recovered == payer) return true;"),
  ("anyone can veto", "        if (msg.sender != guardian && msg.sender != owner()) revert NotGuardianOrOwner();\n        address cancelled", "        address cancelled"),
 ]
 M = [m for m in M_ALL if len(sys.argv) < 2 or m[0] in sys.argv[1:]]

@@ -2,6 +2,9 @@
 pragma solidity 0.8.37;
 
 import {ERC20} from "@openzeppelin/contracts/token/ERC20/ERC20.sol";
+import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
+import {ERC20Permit} from "@openzeppelin/contracts/token/ERC20/extensions/ERC20Permit.sol";
+import {ECDSA} from "@openzeppelin/contracts/utils/cryptography/ECDSA.sol";
 
 /// @dev Well-behaved ERC-20 with configurable decimals.
 contract MockToken is ERC20 {
@@ -226,5 +229,44 @@ contract ReservingProxy {
             if iszero(ok) { revert(0, returndatasize()) }
             return(0, returndatasize())
         }
+    }
+}
+
+/// @dev EIP-2612 token with the standard domain (like USDC on Polygon).
+contract PermitToken is ERC20Permit {
+    constructor() ERC20("Permit USD", "pUSD") ERC20Permit("Permit USD") {}
+
+    function decimals() public pure override returns (uint8) {
+        return 6;
+    }
+
+    function mint(address to, uint256 amount) external {
+        _mint(to, amount);
+    }
+}
+
+/// @dev Contract wallet answering EIP-1271 for signatures of its owner key.
+contract Wallet1271 {
+    address public immutable owner;
+
+    constructor(address owner_) {
+        owner = owner_;
+    }
+
+    function isValidSignature(bytes32 hash, bytes calldata signature) external view returns (bytes4) {
+        (address recovered,,) = ECDSA.tryRecoverCalldata(hash, signature);
+        return recovered == owner ? this.isValidSignature.selector : bytes4(0xffffffff);
+    }
+
+    function approve(address token, address spender, uint256 amount) external {
+        require(msg.sender == owner, "owner");
+        IERC20(token).approve(spender, amount);
+    }
+}
+
+/// @dev Code an EIP-7702 delegate might have: no EIP-1271 at all.
+contract PlainDelegate {
+    function ping() external pure returns (uint256) {
+        return 1;
     }
 }

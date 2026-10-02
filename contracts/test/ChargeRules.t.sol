@@ -177,5 +177,5 @@ contract ChargeRulesTest is Base {
         return keccak256(abi.encode(id, uint256(MANDATES_SLOT)));
     }
 
-    uint256 private constant MANDATES_SLOT = 10;
+    uint256 private constant MANDATES_SLOT = 13;
 }
