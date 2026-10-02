@@ -503,3 +503,35 @@ model KeeperHaltClear {
   @@index([network, clearedUpTo])
   @@map("keeper_halt_clear")
 }
+
+/// A merchant's withdrawal (api-spec §3.4). The money is reserved in the ledger when the request is
+/// accepted; the transfer is signed only on an operator's command (owner's decision 2026-10-02) and
+/// stored before it is broadcast; the ledger books it only from the final Transfer on chain.
+model Payout {
+  id             String    @id
+  merchantId     String    @map("merchant_id")
+  idempotencyKey String    @map("idempotency_key")
+  network        String
+  token          String // symbol
+  tokenAddress   String    @map("token_address")
+  asset          String
+  amount         Decimal   @db.Decimal(78, 0)
+  /// Destination, lowercase.
+  address        String
+  /// reserving | requested | rejected | signed | sent | completed | failed
+  status         String
+  reason         String?
+  fromAddress    String?   @map("from_address")
+  nonce          Int?
+  rawTx          String?   @map("raw_tx")
+  txHash         String?   @unique @map("tx_hash")
+  ledgerTxId     BigInt?   @unique @map("ledger_tx_id")
+  sentAt         DateTime? @map("sent_at")
+  completedAt    DateTime? @map("completed_at")
+  createdAt      DateTime  @default(now()) @map("created_at")
+  updatedAt      DateTime  @updatedAt @map("updated_at")
+
+  @@unique([merchantId, idempotencyKey])
+  @@index([network, status])
+  @@map("payout")
+}

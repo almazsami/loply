@@ -7,6 +7,7 @@ import { merchantAuth, type AuthVariables } from './auth'
 import { ApiError, sendError } from './errors'
 import { createChargeRoutes } from './charges'
 import { createMandateRoutes } from './mandates'
+import { createPayoutRoutes } from './payouts'
 import { createPlanRoutes } from './plans'
 import type { Secrets } from './secrets'
 import { createWebhookRoutes } from './webhooks'
@@ -46,6 +47,7 @@ export function createMerchantApi(opts: MerchantApiOptions) {
   )
 
   api.route('/charges', createChargeRoutes(opts))
+  api.route('/', createPayoutRoutes(opts))
   api.route('/webhooks', createWebhookRoutes({ ...opts, testnet: opts.testnet ?? false }))
 
   api.onError((error, c) => {
