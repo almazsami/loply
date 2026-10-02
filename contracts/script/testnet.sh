@@ -42,7 +42,7 @@ case "$action" in
     # In gwei: wei amounts above ~9.2 coins overflow bash integers.
     price_gwei=$(cast to-unit "$(cast gas-price --rpc-url "$rpc")" gwei); price_gwei=$(( ${price_gwei%.*} + 1 ))
     [[ ${#gas_args[@]} -gt 0 ]] && price_gwei=26
-    need_gwei=$(( 3500000 * price_gwei ))
+    need_gwei=$(( 4600000 * price_gwei ))  # v2 deploy measured 4.36M gas on BSC testnet, 2026-10-02
     have_gwei=$(cast to-unit "$(cast balance "$DEPLOYER_ADDRESS" --rpc-url "$rpc")" gwei); have_gwei=${have_gwei%.*}
     (( have_gwei >= need_gwei )) || { echo "Need about $(cast from-wei "$need_gwei" gwei) native coin for the deploy, have $(cast from-wei "$have_gwei" gwei). Stopping." >&2; exit 1; }
     echo "Simulating..."
