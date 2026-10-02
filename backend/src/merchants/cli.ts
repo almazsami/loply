@@ -29,7 +29,7 @@ async function main() {
     if (command === 'create') {
       const [name, webhook] = args
       if (!name) throw new Error('usage: bun run merchant create "<name>" [webhook_url]')
-      const testnet = loadNetworks(providerEnv()).every((n) => n.testnet)
+      const testnet = ((ns) => ns.length > 0 && ns.every((n) => n.testnet))(loadNetworks(providerEnv()))
       const created = await createMerchant(prisma, secrets, { name, webhookUrl: webhook ? checkWebhookUrl(webhook, testnet) : null })
       const dir = join(homedir(), '.loply', 'merchants')
       mkdirSync(dir, { recursive: true, mode: 0o700 })
@@ -46,7 +46,7 @@ async function main() {
     if (command === 'set-webhook') {
       const [id, url] = args
       if (!id || !url) throw new Error('usage: bun run merchant set-webhook <merchantId> <url|none>')
-      const testnet = loadNetworks(providerEnv()).every((n) => n.testnet)
+      const testnet = ((ns) => ns.length > 0 && ns.every((n) => n.testnet))(loadNetworks(providerEnv()))
       await prisma.merchant.update({ where: { id }, data: { webhookUrl: url === 'none' ? null : checkWebhookUrl(url, testnet) } })
       console.log('webhook URL updated')
       return

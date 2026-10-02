@@ -1,7 +1,6 @@
 import { randomBytes } from 'node:crypto'
 import type { Hex } from 'viem'
 
-import { chargeDueAt, type Period } from '../billing/periods'
 import { newId } from '../api/secrets'
 import type { ChainAdapter, ChargeReason } from '../chains/adapter'
 import type { EvmNetwork } from '../chains/networks'
@@ -32,6 +31,7 @@ const systemRetryMs = 5 * 60 * 1000
 /** A sent transaction with no receipt whose nonce was used by another one, for this long, is dropped. */
 const dropAfterMs = 10 * 60 * 1000
 const rebroadcastAfterMs = 60 * 1000
+const stuckAfterMs = 15 * 60 * 1000
 
 // Everything else (paused, node down, token not allowed, unknown) is ours, not the customer's.
 const customerReasons = new Set<ChargeReason>(['InsufficientBalance', 'InsufficientAllowance', 'AmountAboveCap'])
@@ -81,7 +81,8 @@ export function createKeeper(opts: KeeperOptions) {
             mandateId: m.id,
             network: m.network,
             cycle,
-            dueAt: chargeDueAt(m.firstChargeAt!, cycle, m.plan.period as Period, m.plan.periodSeconds),
+            // The mandate's next due date is the source of truth (it may have been rebased, settlement.ts).
+            dueAt: m.nextChargeAt!,
             status: 'scheduled',
             amount: offer.amount,
             merchantCredit: offer.merchantCredit,
@@ -186,12 +187,9 @@ export function createKeeper(opts: KeeperOptions) {
     })
     if (!charge) return null
     const mandate = await prisma.mandate.findUniqueOrThrow({ where: { id: charge.mandateId }, include: { plan: true } })
-    if (!['active', 'overdue'].includes(mandate.status) || mandate.chainMandateId === null) {
-      await prisma.charge.update({ where: { id: charge.id }, data: { status: 'cancelled', lastReason: `mandate_${mandate.status}`, nextAttemptAt: null } })
-      return 'cancelled'
-    }
     // mandate-contract-spec §6a rule 3: an earlier attempt that reached the chain after all is never
-    // retried with a new chargeRef: wait for the confirmation service to book it.
+    // retried with a new chargeRef: wait for the confirmation service to book it. Checked before the
+    // mandate status: money that already moved is booked even if the mandate was cancelled since.
     const refs = charge.attempts.flatMap((a) => (a.chargeRef ? [a.chargeRef] : []))
     if (refs.length > 0) {
       const seen = await prisma.chainEvent.findFirst({
@@ -204,6 +202,10 @@ export function createKeeper(opts: KeeperOptions) {
       }
     }
 
+    if (!['active', 'overdue'].includes(mandate.status) || mandate.chainMandateId === null) {
+      await prisma.charge.update({ where: { id: charge.id }, data: { status: 'cancelled', lastReason: `mandate_${mandate.status}`, nextAttemptAt: null } })
+      return 'cancelled'
+    }
     const state = await adapter.getMandate(ref(mandate.chainMandateId)).catch(() => undefined)
     if (state === undefined) return systemDelay(charge, 'ChainUnavailable', now).then(() => 'system')
     if (state === null) return systemDelay(charge, 'MandateNotFound', now).then(() => 'system')
@@ -320,15 +322,31 @@ export function createKeeper(opts: KeeperOptions) {
       else await systemDelay(a.charge, reason, now)
       return false
     }
-    // No receipt. Its nonce used by another transaction for long enough: it can never be mined.
+    // No receipt. "Dropped" needs every sign at once, each a definite answer (a failed read throws):
+    // long enough, its nonce used, the node does not know the transaction, and the mandate shows no
+    // charge since it was sent. Calling a mined charge dropped would charge the customer twice.
     const sentAt = a.sentAt ?? a.updatedAt
-    if (now.getTime() - sentAt.getTime() > dropAfterMs && (await writer.latestNonce()) > a.nonce!) {
+    if (now.getTime() - sentAt.getTime() > dropAfterMs && (await writer.latestNonce()) > a.nonce! && !(await writer.known(hash))) {
+      const m = await prisma.mandate.findUniqueOrThrow({ where: { id: a.charge.mandateId } })
+      const state = m.chainMandateId ? await adapter.getMandate(ref(m.chainMandateId)) : null
+      if (state && state.windowStart !== null && state.windowStart * 1000 >= sentAt.getTime() - 120_000 && state.chargedInWindow > 0n) {
+        // Something was charged after we sent: assume it was ours and wait for its event.
+        await prisma.$transaction([
+          prisma.chargeAttempt.update({ where: { id: a.id }, data: { status: 'mined', reason: 'inferred_from_mandate_state' } }),
+          prisma.charge.updateMany({ where: { id: a.chargeId, status: 'processing' }, data: { status: 'confirming', txHash: hash } }),
+        ])
+        log({ level: 'alert', event: 'receipt_missing_but_charged', attemptId: a.id.toString() })
+        return false
+      }
       await prisma.chargeAttempt.update({ where: { id: a.id }, data: { status: 'dropped', reason: 'nonce_used' } })
       log({ level: 'alert', event: 'dropped', attemptId: a.id.toString() })
       if (owned) await systemDelay(a.charge, 'dropped', now)
       return false
     }
     if (a.status === 'signed' || now.getTime() - sentAt.getTime() > rebroadcastAfterMs) await send(a.id, a.rawTx as Hex)
+    // Not mined for long (tip too low for the network now): every charge of this network waits behind
+    // it. Fee replacement is not built yet (security review stage 5, #6): a person must look.
+    if (now.getTime() - sentAt.getTime() > stuckAfterMs) log({ level: 'alert', event: 'keeper_tx_stuck', attemptId: a.id.toString() })
     return true
   }
 

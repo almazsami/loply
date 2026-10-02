@@ -91,6 +91,18 @@ describe('payouts', () => {
     expect(await w.available()).toBe(4n * ONE)
   })
 
+  test('two identical requests at once, more than half the balance: one payout, reserved once, never stuck', async () => {
+    const { w, post, to } = await funded()
+    const key = randomUUID()
+    const body = { network: 'bsc', token: 'USDT', amount: '3.00', address: to }
+    const answers = await Promise.all(Array.from({ length: 6 }, () => post(body, key)))
+    expect(answers.map((r) => r.status)).toEqual(Array(6).fill(201))
+    const ids = new Set(await Promise.all(answers.map(async (r) => (await r.json()).payout_id)))
+    expect(ids.size).toBe(1)
+    expect(await prisma.payout.findUniqueOrThrow({ where: { id: [...ids][0] } })).toMatchObject({ status: 'requested' })
+    expect((await w.call('GET', '/v1/balances')).balances[0]).toMatchObject({ available: '1.00', payout_pending: '3.00' })
+  })
+
   test('bad requests: our own addresses, a bad amount, an unknown network', async () => {
     const { post, to } = await funded()
     const cases: [unknown, number][] = [

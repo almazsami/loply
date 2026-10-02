@@ -43,4 +43,15 @@ describe('chain writer', () => {
     expect(tx.value ?? 0n).toBe(0n)
     expect(tx.data!.slice(0, 10)).toBe('0xdaf5c2a7') // chargeBatch(uint256[],uint256[],bytes32[])
   })
+
+  test('receipt: "not found" is null, any other failure is an error, never "not mined"', async () => {
+    const { TransactionReceiptNotFoundError, TransactionNotFoundError } = await import('viem')
+    const hash = `0x${'11'.repeat(32)}` as Hex
+    const missing = createChainWriter(amoy!, generatePrivateKey(), fakeClient({ getTransactionReceipt: async () => { throw new TransactionReceiptNotFoundError({ hash }) }, getTransaction: async () => { throw new TransactionNotFoundError({ hash }) } }))
+    expect(await missing.receipt(hash, call.chargeRef)).toBeNull()
+    expect(await missing.known(hash)).toBe(false)
+    const flaky = createChainWriter(amoy!, generatePrivateKey(), fakeClient({ getTransactionReceipt: async () => { throw new Error('429 Too Many Requests') }, getTransaction: async () => { throw new Error('timeout') } }))
+    await expect(flaky.receipt(hash, call.chargeRef)).rejects.toThrow('receipt read failed')
+    await expect(flaky.known(hash)).rejects.toThrow('transaction read failed')
+  })
 })

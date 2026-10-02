@@ -8,6 +8,8 @@ import {
   http,
   keccak256,
   type Address,
+  TransactionNotFoundError,
+  TransactionReceiptNotFoundError,
   type Hex,
   type PublicClient,
 } from 'viem'
@@ -15,7 +17,7 @@ import { privateKeyToAccount } from 'viem/accounts'
 
 import type { EvmNetwork } from '../chains/networks'
 import { loplyMandatesEventsAbi, loplyMandatesKeeperAbi } from '../chains/evm/abi'
-import { contractReasons, type ChargeReason } from '../chains/adapter'
+import { ChainUnavailableError, contractReasons, type ChargeReason } from '../chains/adapter'
 
 /**
  * What the keeper does on chain, and nothing else: sign `chargeBatch` with the keeper key, send
@@ -48,7 +50,10 @@ export type ChainWriter = {
   sign(c: ChargeTx, nonce: number, gas: bigint, fees: { maxFeePerGas: bigint; maxPriorityFeePerGas: bigint }): Promise<{ raw: Hex; hash: Hex }>
   /** Sends stored bytes. "Already known" and "nonce too low" are not errors here: the receipt decides. */
   broadcast(raw: Hex): Promise<void>
+  /** null only when the node definitely has no receipt; any other failure throws ChainUnavailableError. */
   receipt(hash: Hex, chargeRef: Hex): Promise<Receipt | null>
+  /** Whether the node knows the transaction at all (mempool or chain); throws when it cannot say. */
+  known(hash: Hex): Promise<boolean>
 }
 
 export function createChainWriter(network: EvmNetwork, privateKey: Hex, client?: PublicClient): ChainWriter {
@@ -100,6 +105,16 @@ export function createChainWriter(network: EvmNetwork, privateKey: Hex, client?:
       return { raw, hash: keccak256(raw) }
     },
 
+    async known(hash) {
+      try {
+        await rpc.getTransaction({ hash })
+        return true
+      } catch (error) {
+        if (error instanceof TransactionNotFoundError) return false
+        throw new ChainUnavailableError(`${network.id}: transaction read failed`, { cause: error })
+      }
+    },
+
     async broadcast(raw) {
       try {
         await rpc.sendRawTransaction({ serializedTransaction: raw })
@@ -114,8 +129,11 @@ export function createChainWriter(network: EvmNetwork, privateKey: Hex, client?:
       let r
       try {
         r = await rpc.getTransactionReceipt({ hash })
-      } catch {
-        return null // not mined (viem throws TransactionReceiptNotFoundError)
+      } catch (error) {
+        // Only a definite "no such receipt" means not mined. A timeout, a 429 or "indexing in
+        // progress" is not an answer: deciding "dropped" on it could charge the customer twice.
+        if (error instanceof TransactionReceiptNotFoundError) return null
+        throw new ChainUnavailableError(`${network.id}: receipt read failed`, { cause: error })
       }
       let outcome: Receipt['outcome'] = null
       for (const log of r.logs) {

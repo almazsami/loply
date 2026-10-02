@@ -97,7 +97,16 @@ export function createPayoutSender(opts: { prisma: DbClient; network: EvmNetwork
           data: [{ network: network.id, txHash: p.txHash!, purpose: 'payout', gasUsed: r.gasUsed.toString(), effectiveGasPrice: r.effectiveGasPrice.toString(), feeWei: (r.gasUsed * r.effectiveGasPrice).toString() }],
           skipDuplicates: true,
         })
-        if (r.status === 'reverted') await fail(id, 'reverted', 'sent')
+        if (r.status === 'reverted') {
+          // Only a final revert releases the money: a reorg could still bring the transfer back as a
+          // success, and then the merchant would be paid twice. Until then: run the command again.
+          const finalized = await rpc.getBlock({ blockTag: 'finalized' }).catch(() => null)
+          if (finalized && finalized.number !== null && finalized.number >= r.blockNumber) await fail(id, 'reverted', 'sent')
+          else {
+            await Bun.sleep(2_000)
+            continue
+          }
+        }
         break
       }
       await Bun.sleep(1_000)

@@ -28,7 +28,7 @@ for (const signal of ['SIGINT', 'SIGTERM'] as const) process.on(signal, () => (s
 
 const env = providerEnv()
 const networks = loadNetworks(env)
-const testnet = networks.every((n) => n.testnet)
+const testnet = networks.length > 0 && networks.every((n) => n.testnet)
 const prisma = createPrisma(process.env.DATABASE_URL ?? localDatabaseUrl)
 const checkoutBaseUrl = process.env.LOPLY_CHECKOUT_URL ?? 'https://pay.loply.io/m/'
 const adapters = new Map(networks.map((n) => [n.id, { adapter: createEvmAdapter(n), network: n }]))

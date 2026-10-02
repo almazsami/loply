@@ -39,6 +39,18 @@ function chargesLeft(input: { allowance: bigint; amount: bigint; expiry: number;
   return Math.min(left, byExpiry)
 }
 
+/**
+ * The next due date after charge `cycle` was paid. On schedule: the calendar from the first charge.
+ * Paid more than a period late (overdue and retried, or the keeper was down): missed periods are
+ * not charged after the fact; the schedule restarts one period after the payment. Without this a
+ * customer who pays a January charge in March would be charged February and March at once.
+ * Interim rule of 2026-10-02, awaiting the owner's decision (AGENTS.md §7).
+ */
+export function nextDue(firstChargeAt: Date, cycle: number, period: Period, nominal: number, paidAt: Date) {
+  const onSchedule = chargeDueAt(firstChargeAt, cycle + 1, period, nominal)
+  return onSchedule.getTime() > paidAt.getTime() ? onSchedule : chargeDueAt(paidAt, 1, period, nominal)
+}
+
 export function createSettlement(opts: {
   prisma: DbClient
   networks: EvmNetwork[]
@@ -70,7 +82,19 @@ export function createSettlement(opts: {
         log({ level: 'alert', event: 'double_charge', chargeId: r.charge_id })
         continue
       }
-      const { count } = await prisma.charge.updateMany({ where: { id: r.charge_id, ledgerTxId: null }, data: { ledgerTxId: r.ledger_tx_id, status: 'aml_pending', nextAttemptAt: null } })
+      // Final charges are never moved back (the database refuses it, and one stuck row would stop
+      // settlement for the whole network); money for a cancelled charge is a person's job.
+      const { count } = await prisma.charge.updateMany({
+        where: { id: r.charge_id, ledgerTxId: null, status: { notIn: ['completed', 'blocked', 'cancelled'] } },
+        data: { ledgerTxId: r.ledger_tx_id, status: 'aml_pending', nextAttemptAt: null },
+      })
+      if (count === 0) {
+        await prisma.ledgerIncident.createMany({
+          data: [{ network: networkId, kind: 'charge_after_close', chainEventId: r.chain_event_id, details: { chargeId: r.charge_id, ledgerTxId: r.ledger_tx_id.toString() } }],
+          skipDuplicates: true,
+        })
+        log({ level: 'alert', event: 'charge_after_close', chargeId: r.charge_id })
+      }
       linked += count
     }
     return linked
@@ -112,7 +136,7 @@ export function createSettlement(opts: {
           ...(live
             ? exhausted
               ? { status: 'exhausted', nextChargeAt: null }
-              : { status: 'active', nextChargeAt: chargeDueAt(before.firstChargeAt!, c.cycle + 1, before.plan.period as Period, before.plan.periodSeconds) }
+              : { status: 'active', nextChargeAt: nextDue(before.firstChargeAt!, c.cycle, before.plan.period as Period, before.plan.periodSeconds, new Date()) }
             : {}),
         },
         include: { plan: true },
@@ -178,12 +202,23 @@ export function createSettlement(opts: {
     return sent
   }
 
+  /**
+   * Charges that went on chain but were never booked (a reorg took the block and the transaction did
+   * not come back, or an event was missed): nothing moves them on by itself, so a person must look.
+   */
+  async function stuck(networkId: string, olderThanMs = 30 * 60_000) {
+    const rows = await prisma.charge.findMany({ where: { network: networkId, status: 'confirming', updatedAt: { lt: new Date(Date.now() - olderThanMs) } }, select: { id: true } })
+    for (const r of rows) log({ level: 'alert', event: 'charge_stuck_confirming', network: networkId, chargeId: r.id })
+    return rows.length
+  }
+
   async function run(networkId: string) {
+    await stuck(networkId)
     const linked = await linkLedger(networkId)
     const decided = await decide(networkId)
     const expiring = await warnExpiring(networkId)
     return { linked, ...decided, expiring }
   }
 
-  return { linkLedger, decide, warnExpiring, run }
+  return { linkLedger, decide, warnExpiring, stuck, run }
 }

@@ -7,10 +7,12 @@ import { hmacHex, sameHex, type Secrets } from './secrets'
 /**
  * Request authentication, api-spec §2:
  *   X-Merchant-Id, X-Timestamp (unix seconds), X-Signature = hex HMAC-SHA256(api_secret, signed)
- *   signed = timestamp + "." + METHOD + "." + path_with_query + "." + raw_body
+ *   signed = timestamp + "." + METHOD + "." + path_with_query + "." + idempotency_key + "." + raw_body
  *
  * Method and path are signed too (a change to the spec draft, 2026-10-02): with the body alone, a
- * captured signature of a body-less GET would also be valid for `DELETE /v1/mandates/{id}`.
+ * captured signature of a body-less GET would also be valid for `DELETE /v1/mandates/{id}`. The
+ * Idempotency-Key is signed as well (empty when absent; review of stage 5, #9): otherwise a captured
+ * POST /payouts could be replayed within the 5 minutes under a fresh key as a second payout.
  * A request older or newer than 5 minutes is refused, so a captured request cannot be replayed later.
  */
 
@@ -20,8 +22,8 @@ export type AuthVariables = { merchantId: string; rawBody: string }
 
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 
-export function signedPayload(timestamp: string, method: string, pathWithQuery: string, rawBody: string) {
-  return `${timestamp}.${method.toUpperCase()}.${pathWithQuery}.${rawBody}`
+export function signedPayload(timestamp: string, method: string, pathWithQuery: string, rawBody: string, idempotencyKey = '') {
+  return `${timestamp}.${method.toUpperCase()}.${pathWithQuery}.${idempotencyKey}.${rawBody}`
 }
 
 export function merchantAuth(opts: {
@@ -45,7 +47,7 @@ export function merchantAuth(opts: {
     }
     const rawBody = await c.req.text()
     const url = new URL(c.req.url)
-    const payload = signedPayload(timestamp, c.req.method, url.pathname + url.search, rawBody)
+    const payload = signedPayload(timestamp, c.req.method, url.pathname + url.search, rawBody, c.req.header('idempotency-key') ?? '')
     const keys = await opts.prisma.merchantKey.findMany({ where: { merchantId, purpose: 'api', revokedAt: null } })
     const ok = keys.some((k) => {
       const secret = opts.secrets.derive('api', k.id)

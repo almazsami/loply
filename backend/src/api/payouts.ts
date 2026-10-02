@@ -109,11 +109,18 @@ export function createPayoutRoutes(opts: { prisma: DbClient; networks: EvmNetwor
           await ledger.reservePayout({ requestId: p.id, merchantId, asset, amount })
         } catch (error) {
           if (!(error instanceof InsufficientFundsError)) throw error
-          await prisma.payout.update({ where: { id: p.id }, data: { status: 'rejected', reason: 'insufficient_funds' } })
-          const available = await ledger.balance(accounts.available(merchantId, asset).code)
-          throw unprocessable('insufficient_funds', 'Not enough available balance', { required: body.amount, available: formatUnits(available, token.decimals) })
+          // A concurrent request with the same key may have reserved it already: then the balance is
+          // short *because of this payout*, and it is accepted, not refused.
+          const reserved = await prisma.ledgerTransaction.findUnique({ where: { idempotencyKey: `payout_reserve:${merchantId}:${p.id}` } })
+          if (!reserved) {
+            await prisma.payout.updateMany({ where: { id: p.id, status: 'reserving' }, data: { status: 'rejected', reason: 'insufficient_funds' } })
+            const available = await ledger.balance(accounts.available(merchantId, asset).code)
+            throw unprocessable('insufficient_funds', 'Not enough available balance', { required: body.amount, available: formatUnits(available, token.decimals) })
+          }
         }
-        p = await prisma.payout.update({ where: { id: p.id }, data: { status: 'requested' } })
+        // Conditional: of two concurrent requests, the second changes nothing.
+        await prisma.payout.updateMany({ where: { id: p.id, status: 'reserving' }, data: { status: 'requested' } })
+        p = await prisma.payout.findUniqueOrThrow({ where: { id: p.id } })
         return c.json(view(p), 201)
       }
       c.header('Idempotent-Replayed', 'true')

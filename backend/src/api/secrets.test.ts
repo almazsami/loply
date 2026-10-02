@@ -38,7 +38,9 @@ describe('secrets', () => {
   })
 
   test('method and path are part of what is signed', () => {
-    expect(signedPayload('1', 'get', '/v1/ping', '')).toBe('1.GET./v1/ping.')
+    expect(signedPayload('1', 'get', '/v1/ping', '')).toBe('1.GET./v1/ping..')
+    expect(signedPayload('1', 'POST', '/v1/payouts', '{}', 'k1')).toBe('1.POST./v1/payouts.k1.{}')
+    expect(signedPayload('1', 'POST', '/v1/payouts', '{}', 'k1')).not.toBe(signedPayload('1', 'POST', '/v1/payouts', '{}', 'k2'))
     expect(signedPayload('1', 'GET', '/v1/mandates/md_1', '')).not.toBe(signedPayload('1', 'DELETE', '/v1/mandates/md_1', ''))
   })
 })

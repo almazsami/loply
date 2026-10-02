@@ -1,5 +1,5 @@
 import { lookup } from 'node:dns/promises'
-import { isIP } from 'node:net'
+import { BlockList, isIP } from 'node:net'
 
 import type { Secrets } from '../api/secrets'
 import { hmacHex } from '../api/secrets'
@@ -24,15 +24,31 @@ export function signatureHeader(secret: string, timestamp: number, body: string)
   return `t=${timestamp},v1=${hmacHex(secret, `${timestamp}.${body}`)}`
 }
 
-/** True for addresses inside our own network or the machine: loopback, private, link-local, CGNAT. */
+/**
+ * Addresses a webhook must never reach: our machine, private networks, link-local and cloud
+ * metadata, carrier NAT, documentation, benchmarking, multicast and reserved ranges (IANA special
+ * purpose registries). IPv6 forms that embed IPv4 (::ffff:7f00:1 is 127.0.0.1, NAT64) are refused
+ * outright: no merchant endpoint needs them. Parsing is Node's own (net.BlockList).
+ */
+// Two lists: Node matches IPv4 against an IPv4-mapped IPv6 rule too (::ffff:0:0/96 would block
+// every IPv4 address), so each family is checked only against its own rules.
+const blocked4 = new BlockList()
+const blocked6 = new BlockList()
+for (const [net, prefix] of [
+  ['0.0.0.0', 8], ['10.0.0.0', 8], ['100.64.0.0', 10], ['127.0.0.0', 8], ['169.254.0.0', 16], ['172.16.0.0', 12],
+  ['192.0.0.0', 24], ['192.0.2.0', 24], ['192.88.99.0', 24], ['192.168.0.0', 16], ['198.18.0.0', 15],
+  ['198.51.100.0', 24], ['203.0.113.0', 24], ['224.0.0.0', 4], ['240.0.0.0', 4],
+] as const) blocked4.addSubnet(net, prefix, 'ipv4')
+for (const [net, prefix] of [
+  ['::', 128], ['::1', 128], ['::ffff:0:0', 96], ['64:ff9b::', 96], ['64:ff9b:1::', 48], ['100::', 64], ['2001:db8::', 32],
+  ['2002::', 16], ['fc00::', 7], ['fe80::', 10], ['fec0::', 10], ['ff00::', 8],
+] as const) blocked6.addSubnet(net, prefix, 'ipv6')
+
 export function isPrivateAddress(ip: string) {
-  if (isIP(ip) === 4) {
-    const [a, b] = ip.split('.').map(Number) as [number, number]
-    return a === 0 || a === 10 || a === 127 || (a === 169 && b === 254) || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168) || (a === 100 && b >= 64 && b <= 127) || a >= 224
-  }
-  const v6 = ip.toLowerCase()
-  if (v6.startsWith('::ffff:')) return isPrivateAddress(v6.slice(7))
-  return v6 === '::' || v6 === '::1' || v6.startsWith('fc') || v6.startsWith('fd') || v6.startsWith('fe80')
+  const family = isIP(ip)
+  if (family === 4) return blocked4.check(ip, 'ipv4')
+  if (family === 6) return blocked6.check(ip, 'ipv6')
+  return true // not an address at all: refuse
 }
 
 export type SendResult = { ok: boolean; statusCode: number | null; error: string | null; durationMs: number; responseBody?: string }

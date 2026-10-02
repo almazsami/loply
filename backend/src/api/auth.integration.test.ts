@@ -58,7 +58,7 @@ describe('merchant API authentication', () => {
     const good = await signedRequest(app, { merchantId: m.merchantId, secret: m.apiSecret, path: '/v1/ping', timestamp: Number(ts) })
     expect(good.status).toBe(200)
     // Reuse the headers of a signed GET /v1/ping elsewhere.
-    const sig = (await import('./secrets')).hmacHex(m.apiSecret, `${ts}.GET./v1/ping.`)
+    const sig = (await import('./secrets')).hmacHex(m.apiSecret, `${ts}.GET./v1/ping..`)
     const headers = { 'x-merchant-id': m.merchantId, 'x-timestamp': ts, 'x-signature': sig }
     expect((await app.request('/v1/ping', { headers })).status).toBe(200)
     expect((await app.request('/v1/ping?x=1', { headers })).status).toBe(401)
@@ -80,6 +80,26 @@ describe('merchant API authentication', () => {
     const m = await merchant()
     await prisma.merchantKey.updateMany({ where: { merchantId: m.merchantId, purpose: 'api' }, data: { fingerprint: '0000000000000000' } })
     expect((await signedRequest(app, { merchantId: m.merchantId, secret: m.apiSecret, path: '/v1/ping' })).status).toBe(401)
+  })
+
+  test('the Idempotency-Key is signed: a captured POST cannot be replayed under a fresh key', async () => {
+    const m = await merchant()
+    const ts = Math.floor(Date.now() / 1000)
+    const ok = await signedRequest(app, { merchantId: m.merchantId, secret: m.apiSecret, method: 'POST', path: '/v1/ping', body: {}, timestamp: ts, idempotencyKey: 'k1' })
+    expect(ok.status).toBe(404) // signed fine; no such POST route
+    // The attacker has the captured request (signature for key k1), not the secret.
+    const replay = await app.request('/v1/ping', {
+      method: 'POST',
+      headers: {
+        'x-merchant-id': m.merchantId,
+        'x-timestamp': String(ts),
+        'x-signature': (await import('./secrets')).hmacHex(m.apiSecret, `${ts}.POST./v1/ping.k1.{}`),
+        'idempotency-key': 'k2',
+        'content-type': 'application/json',
+      },
+      body: '{}',
+    })
+    expect(replay.status).toBe(401)
   })
 
   test('nothing secret is stored', async () => {

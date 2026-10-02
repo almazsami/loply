@@ -9,7 +9,7 @@ const app = createApp({
   chains: runtime.chains,
   // An explicit switch, not derived from the bind address alone (security review stage 3, #9).
   exposeInternal: runtime.env.LOPLY_INTERNAL_ROUTES === 'on' && isLoopbackHost(runtime.env.HOST),
-  merchantApi: runtime.secrets ? { prisma: runtime.prisma, secrets: runtime.secrets, networks: [...runtime.chains.values()].map((c) => c.network), chains: runtime.chains, checkoutBaseUrl: runtime.env.LOPLY_CHECKOUT_URL, testnet: [...runtime.chains.values()].every((c) => c.network.testnet) } : undefined,
+  merchantApi: runtime.secrets ? { prisma: runtime.prisma, secrets: runtime.secrets, networks: [...runtime.chains.values()].map((c) => c.network), chains: runtime.chains, checkoutBaseUrl: runtime.env.LOPLY_CHECKOUT_URL, testnet: runtime.chains.size > 0 && [...runtime.chains.values()].every((c) => c.network.testnet) } : undefined,
 })
 
 const server = Bun.serve({

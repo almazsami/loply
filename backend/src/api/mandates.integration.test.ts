@@ -146,6 +146,7 @@ describe('binding the on-chain mandate', () => {
     await s.created(ref, { period: 60 * day })
     await s.created(ref, { maxCycles: 0 })
     await s.created(ref, { token: '0x00000000000000000000000000000000000000Aa' })
+    await s.created(ref, { expiry: Math.floor(Date.now() / 1000) + 3600 }) // a front-runner's short mandate
     const good = await s.created(ref, { capPerPeriod: '4120000' }) // the payer may choose a lower cap
     const late = await s.created(ref)
     expect(await s.processor.processNetwork(s.network.id)).toEqual({
@@ -154,6 +155,7 @@ describe('binding the on-chain mandate', () => {
       'terms_mismatch:period': 2,
       'terms_mismatch:max_cycles': 1,
       'terms_mismatch:token': 1,
+      'terms_mismatch:expiry': 1,
       activated: 1,
       'not_pending:active': 1,
     })

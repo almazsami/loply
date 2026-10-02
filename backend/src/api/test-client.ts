@@ -12,7 +12,7 @@ export function signedRequest(
   const headers: Record<string, string> = {
     'x-merchant-id': opts.merchantId,
     'x-timestamp': ts,
-    'x-signature': hmacHex(opts.secret, signedPayload(ts, method, opts.path, raw)),
+    'x-signature': hmacHex(opts.secret, signedPayload(ts, method, opts.path, raw, opts.idempotencyKey ?? '')),
   }
   if (raw !== '') headers['content-type'] = 'application/json'
   if (opts.idempotencyKey) headers['idempotency-key'] = opts.idempotencyKey

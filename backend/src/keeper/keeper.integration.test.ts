@@ -162,24 +162,40 @@ describe('the keeper on a real contract', () => {
   })
 
   test('a node loses the receipt of a charge that went through: never a second charge', async () => {
-    const w = await world({ writer: (base) => ({ ...base, receipt: async () => null }) })
+    // The worst node: no receipt, does not know the transaction, nonce used. Only the mandate's own
+    // state on chain still tells the truth.
+    const w = await world({ writer: (base) => ({ ...base, receipt: async () => null, known: async () => false }) })
     const md = await w.subscribe()
     const t0 = await chainNow()
     expect(await w.keeper.tick(t0)).toMatchObject({ attempted: 'sent' })
-    await w.seen() // the confirmation service sees the Charged event at the head
-    // Eleven minutes on, the nonce is used and still no receipt: the keeper must call it dropped...
     const later = new Date(t0.getTime() + 11 * 60_000)
-    expect(await w.keeper.tick(later)).not.toHaveProperty('inFlight')
-    expect((await w.charges(md.id))[0]!.attempts[0]!.status).toBe('dropped')
-    // ...and yet, when the retry comes, it finds its own chargeRef on chain and sends nothing.
     const n = await w.nonce()
+    await w.keep(later)
     await w.keep(new Date(later.getTime() + 6 * 60_000))
     expect(await w.nonce()).toBe(n)
-    expect((await w.charges(md.id))[0]!.status).toBe('confirming')
+    const [c] = await w.charges(md.id)
+    expect(c!.attempts).toHaveLength(1)
+    expect(c!.attempts[0]).toMatchObject({ status: 'mined', reason: 'inferred_from_mandate_state' })
     await w.worker()
     expect((await w.charges(md.id))[0]!.status).toBe('completed')
     expect(await prisma.chainEvent.count({ where: { network: w.network.id, kind: 'charged', mandateId: md.chainMandateId!, status: 'final' } })).toBe(1)
     expect(await w.available()).toBe(4n * ONE)
+  })
+
+  test('a node that cannot answer about a receipt never makes a charge look dropped', async () => {
+    const w = await world({
+      writer: (base) => ({
+        ...base,
+        receipt: async () => {
+          throw new (await import('../chains/adapter')).ChainUnavailableError('429')
+        },
+      }),
+    })
+    const md = await w.subscribe()
+    const t0 = await chainNow()
+    await w.keeper.tick(t0)
+    await expect(w.keeper.tick(new Date(t0.getTime() + 60 * 60_000))).rejects.toThrow('429')
+    expect((await w.charges(md.id))[0]!.attempts.map((a) => a.status)).toEqual(['sent'])
   })
 
   test('the customer lowers the cap: to the price, we give up our fees; below the price, no charge', async () => {

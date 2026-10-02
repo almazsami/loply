@@ -74,13 +74,14 @@ async function api(merchantId: string, method: string, path: string, body?: stri
   const env = merchantEnv(merchantId)
   const ts = String(Math.floor(Date.now() / 1000))
   const raw = body ?? ''
+  const key = method.toUpperCase() === 'POST' ? crypto.randomUUID() : ''
   const headers: Record<string, string> = {
     'x-merchant-id': merchantId,
     'x-timestamp': ts,
-    'x-signature': hmacHex(env.LOPLY_API_SECRET!, signedPayload(ts, method, path, raw)),
+    'x-signature': hmacHex(env.LOPLY_API_SECRET!, signedPayload(ts, method, path, raw, key)),
   }
   if (raw) headers['content-type'] = 'application/json'
-  if (method.toUpperCase() === 'POST') headers['idempotency-key'] = crypto.randomUUID()
+  if (key) headers['idempotency-key'] = key
   const base = process.env.LOPLY_API_URL ?? 'http://127.0.0.1:3000'
   const res = await fetch(base + path, { method: method.toUpperCase(), headers, body: raw || undefined })
   console.log(res.status, JSON.stringify(await res.json(), null, 2))

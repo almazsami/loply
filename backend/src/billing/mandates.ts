@@ -159,7 +159,10 @@ export function createMandateProcessor(opts: {
     const found = await tx.$queryRaw<{ id: string }[]>`SELECT id FROM mandate WHERE checkout_ref = ${ref} AND network = ${e.network} FOR UPDATE`
     if (found.length === 0) return 'no_order'
     const m = await tx.mandate.findUniqueOrThrow({ where: { id: found[0]!.id }, include: { plan: { include: { prices: true } } } })
-    if (m.status !== 'pending') return `not_pending:${m.status}`
+    if (m.status !== 'pending') {
+      if (m.status === 'active') log({ level: 'alert', event: 'second_mandate_for_order', network: e.network, chainEventId: e.id.toString() })
+      return `not_pending:${m.status}`
+    }
     if (e.seenAt.getTime() > m.linkExpiresAt.getTime()) return 'link_expired'
     const offer = m.plan.prices.find((x) => x.network === m.network && x.token === m.token)!
     const cap = BigInt(p.capPerPeriod)
@@ -174,8 +177,14 @@ export function createMandateProcessor(opts: {
               ? 'period'
               : Number(p.maxCycles) !== m.expectedMaxCycles
                 ? 'max_cycles'
-                : null
+                : // Long enough for the whole plan (12 periods if unlimited): a front-runner's mandate
+                  // that expires in an hour must not take the customer's order (spec §6a rule 4).
+                  Number(p.expiry) * 1000 < Date.now() + (m.expectedMaxCycles || 12) * m.plan.periodSeconds * 1000
+                  ? 'expiry'
+                  : null
     if (mismatch) return `terms_mismatch:${mismatch}`
+    // The payer of a mandate is whoever sent it; until checkout (stage 5a) knows the payer, a second
+    // valid-looking mandate for one order is worth a look.
     const now = new Date()
     const activated = await tx.mandate.update({
       where: { id: m.id },
