@@ -19,7 +19,8 @@
     "merchant": "bun run prisma:generate >/dev/null && bun src/merchants/cli.ts",
     "keeper": "bun run prisma:generate >/dev/null && bun src/keeper/run.ts",
     "worker": "bun run prisma:generate >/dev/null && bun src/worker/run.ts",
-    "payouts": "bun run prisma:generate >/dev/null && bun src/payouts/cli.ts"
+    "payouts": "bun run prisma:generate >/dev/null && bun src/payouts/cli.ts",
+    "sandbox": "bun run prisma:generate >/dev/null && bun src/sandbox/cli.ts"
   },
   "dependencies": {
     "@prisma/adapter-pg": "7.9.0",

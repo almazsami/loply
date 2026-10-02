@@ -20,6 +20,7 @@ import { accounts as ledgerAccounts, assetOf } from '../ledger/accounts'
 import { createLedger } from '../ledger/ledger'
 import { createMerchant } from '../merchants/merchants'
 import { createChainWriter, type ChainWriter } from './chain-writer'
+import { createWebhookDispatcher } from '../webhooks/delivery'
 import { createKeeper } from './keeper'
 
 export const DAY = 86_400
@@ -118,7 +119,9 @@ export async function deployWorld(prisma: DbClient, networkId: string = 'bsc-tes
     const nonce = () => f.node.publicClient.getTransactionCount({ address: f.accounts.keeper.address })
     /** The display-only pass: what the head shows, before finality. */
     const seen = () => service.runOnce({ final: false })
-    return { app, call, plan, ledger, keeper, writer, worker, seen, subscribe, keep, charges, events, available, nonce, merchant: m, network }
+    const webhooks = createWebhookDispatcher({ prisma, secrets, allowPrivate: true, log: () => {} })
+    const deliverWebhooks = () => webhooks.deliverDue(500)
+    return { app, call, plan, ledger, keeper, writer, worker, seen, subscribe, keep, charges, events, available, nonce, deliverWebhooks, merchant: m, network }
   }
 
   return { f, mandatesAbi, tokenAbi, keeperKey, chainNow, warp, finalize, world }
