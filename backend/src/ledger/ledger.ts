@@ -118,12 +118,13 @@ export function createLedger(options: LedgerOptions) {
     return n
   }
 
-  async function createChargeIntent(input: ChargeIntentInput) {
+  /** `db`: the keeper writes the intent in the same transaction as its charge attempt. */
+  async function createChargeIntent(input: ChargeIntentInput, db: Tx | DbClient = prisma) {
     for (const key of ['mandateId', 'amount', 'merchantCredit', 'commission', 'transactionFee'] as const) {
       if (typeof input[key] !== 'bigint') throw new TypeError(`${key} must be a bigint`)
     }
     if (!/^0x[0-9a-fA-F]{64}$/.test(input.chargeRef)) throw new RangeError('chargeRef must be bytes32 hex')
-    return prisma.chargeIntent.create({
+    return db.chargeIntent.create({
       data: {
         network: input.network,
         chargeRef: input.chargeRef.toLowerCase(),

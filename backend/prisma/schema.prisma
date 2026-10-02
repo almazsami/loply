@@ -409,3 +409,97 @@ model WebhookAttempt {
   @@unique([eventId, attempt])
   @@map("webhook_attempt")
 }
+
+/// One billing period of a mandate (api-spec §3.3). Created by the scheduler, never by a merchant.
+/// The split is the plan's frozen tariff; a lowered on-chain cap may reduce our fees, never the
+/// merchant's price (ADR 0001 §3, ADR 0002 decision 2).
+model Charge {
+  id             String          @id
+  merchantId     String          @map("merchant_id")
+  mandateId      String          @map("mandate_id")
+  network        String
+  /// 0 = the first charge of the mandate.
+  cycle          Int
+  dueAt          DateTime        @map("due_at")
+  /// scheduled | processing | confirming | aml_pending | completed | failed | blocked | overdue | cancelled
+  status         String
+  /// Customer-side failures so far (system failures do not count, mandate-contract-spec §6a rule 1).
+  failures       Int             @default(0)
+  nextAttemptAt  DateTime?       @map("next_attempt_at")
+  /// The first failure starts the 5-day retry window (ADR 0001 §5).
+  firstFailedAt  DateTime?       @map("first_failed_at")
+  lastReason     String?         @map("last_reason")
+  amount         Decimal         @db.Decimal(78, 0)
+  merchantCredit Decimal         @map("merchant_credit") @db.Decimal(78, 0)
+  commission     Decimal         @db.Decimal(78, 0)
+  transactionFee Decimal         @map("transaction_fee") @db.Decimal(78, 0)
+  /// The credited charge in the ledger, once the final Charged event was posted.
+  ledgerTxId     BigInt?         @unique @map("ledger_tx_id")
+  txHash         String?         @map("tx_hash")
+  completedAt    DateTime?       @map("completed_at")
+  createdAt      DateTime        @default(now()) @map("created_at")
+  updatedAt      DateTime        @updatedAt @map("updated_at")
+  attempts       ChargeAttempt[]
+
+  @@unique([mandateId, cycle])
+  @@index([network, status, nextAttemptAt])
+  @@index([merchantId, createdAt])
+  @@map("charge")
+}
+
+/// One try to charge. A transaction is signed and stored here *before* it is broadcast: after a
+/// crash the keeper re-broadcasts the very same bytes (same hash, same nonce), so a retry can never
+/// become a second charge. One attempt, one charge intent, one chargeRef.
+model ChargeAttempt {
+  id             BigInt    @id @default(autoincrement())
+  chargeId       String    @map("charge_id")
+  network        String
+  /// preview_failed | preparing | signed | sent | mined | failed_onchain | reverted | dropped | abandoned
+  status         String
+  reason         String?
+  chargeIntentId BigInt?   @unique @map("charge_intent_id")
+  chargeRef      String?   @map("charge_ref")
+  amount         Decimal   @db.Decimal(78, 0)
+  nonce          Int?
+  gasLimit       Decimal?  @map("gas_limit") @db.Decimal(78, 0)
+  rawTx          String?   @map("raw_tx")
+  txHash         String?   @unique @map("tx_hash")
+  sentAt         DateTime? @map("sent_at")
+  createdAt      DateTime  @default(now()) @map("created_at")
+  updatedAt      DateTime  @updatedAt @map("updated_at")
+  charge         Charge    @relation(fields: [chargeId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+
+  @@index([network, status])
+  @@map("charge_attempt")
+}
+
+/// Gas the keeper actually paid, from the receipt (ledger-and-aml-spec §2: costs are in the native
+/// coin, another asset; this journal is what the cost reports and the gas alarms read). Append only.
+model GasSpend {
+  id                BigInt   @id @default(autoincrement())
+  network           String
+  txHash            String   @unique @map("tx_hash")
+  purpose           String // charge | payout
+  gasUsed           Decimal  @map("gas_used") @db.Decimal(78, 0)
+  effectiveGasPrice Decimal  @map("effective_gas_price") @db.Decimal(78, 0)
+  /// gasUsed × effectiveGasPrice, wei.
+  feeWei            Decimal  @map("fee_wei") @db.Decimal(78, 0)
+  createdAt         DateTime @default(now()) @map("created_at")
+
+  @@index([network, createdAt])
+  @@map("gas_spend")
+}
+
+/// A person looked at the unexplained charges (`ledger_incident` charge_unmatched) up to this
+/// incident and let the keeper send again (mandate-contract-spec §6a rule 6). Append only.
+model KeeperHaltClear {
+  id          BigInt   @id @default(autoincrement())
+  network     String
+  clearedUpTo BigInt   @map("cleared_up_to")
+  clearedBy   String   @map("cleared_by")
+  reason      String
+  createdAt   DateTime @default(now()) @map("created_at")
+
+  @@index([network, clearedUpTo])
+  @@map("keeper_halt_clear")
+}

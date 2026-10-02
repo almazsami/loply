@@ -5,6 +5,7 @@ import type { EvmNetwork } from '../chains/networks'
 import type { DbClient } from '../db'
 import { merchantAuth, type AuthVariables } from './auth'
 import { ApiError, sendError } from './errors'
+import { createChargeRoutes } from './charges'
 import { createMandateRoutes } from './mandates'
 import { createPlanRoutes } from './plans'
 import type { Secrets } from './secrets'
@@ -44,6 +45,7 @@ export function createMerchantApi(opts: MerchantApiOptions) {
     createMandateRoutes({ ...opts, chains: opts.chains ?? new Map(), checkoutBaseUrl: opts.checkoutBaseUrl ?? defaultCheckoutBaseUrl }),
   )
 
+  api.route('/charges', createChargeRoutes(opts))
   api.route('/webhooks', createWebhookRoutes({ ...opts, testnet: opts.testnet ?? false }))
 
   api.onError((error, c) => {

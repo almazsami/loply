@@ -53,7 +53,9 @@ export function createEvmAdapter(network: EvmNetwork, client?: PublicClient, wit
   async function pinnedBlock() {
     await ensureChain()
     try {
-      return await rpc.getBlockNumber()
+      // No cache: viem keeps the block number for 4 s by default, and a free check on a 4-second-old
+      // state can pass a charge the chain then refuses (gas burnt) or miss a top-up.
+      return await rpc.getBlockNumber({ cacheTime: 0 })
     } catch (error) {
       throw new ChainUnavailableError(`${network.id}: no RPC answered`, { cause: error })
     }

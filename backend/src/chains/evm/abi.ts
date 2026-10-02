@@ -144,3 +144,18 @@ export const erc20ReadAbi = [
     outputs: [{ type: 'uint256' }],
   },
 ] as const
+
+/** The keeper's only call (ADR 0002): one mandate per batch for now; failures emit ChargeFailed. */
+export const loplyMandatesKeeperAbi = [
+  {
+    type: 'function',
+    name: 'chargeBatch',
+    stateMutability: 'nonpayable',
+    inputs: [
+      { name: 'ids', type: 'uint256[]' },
+      { name: 'amounts', type: 'uint256[]' },
+      { name: 'chargeRefs', type: 'bytes32[]' },
+    ],
+    outputs: [{ name: 'succeeded', type: 'uint256' }],
+  },
+] as const

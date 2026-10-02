@@ -16,7 +16,9 @@
     "prisma:deploy": "prisma migrate deploy",
     "confirmations": "bun run prisma:generate && bun src/confirmations/run.ts",
     "ledger": "bun run prisma:generate >/dev/null && bun src/ledger/cli.ts",
-    "merchant": "bun run prisma:generate >/dev/null && bun src/merchants/cli.ts"
+    "merchant": "bun run prisma:generate >/dev/null && bun src/merchants/cli.ts",
+    "keeper": "bun run prisma:generate >/dev/null && bun src/keeper/run.ts",
+    "worker": "bun run prisma:generate >/dev/null && bun src/worker/run.ts"
   },
   "dependencies": {
     "@prisma/adapter-pg": "7.9.0",

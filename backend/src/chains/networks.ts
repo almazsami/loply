@@ -63,6 +63,11 @@ export type EvmNetwork = {
   payouts: readonly Address[]
   tokens: Partial<Record<TokenSymbol, TokenConfig>>
   tariff: Tariff
+  /**
+   * Lowest priority fee the network's validators accept, wei; null = whatever the node suggests.
+   * Amoy: 25 gwei, the value our testnet scripts have used since 2026-09-28 (contracts/script/testnet.sh).
+   */
+  minPriorityFeeWei?: bigint | null
 }
 
 const catalog: Record<NetworkId, Omit<EvmNetwork, 'rpcUrls'> & { defaultRpcUrls: string[] }> = {
@@ -140,6 +145,7 @@ const catalog: Record<NetworkId, Omit<EvmNetwork, 'rpcUrls'> & { defaultRpcUrls:
     finality: 'finalized_tag',
     confirmQuorum: 1,
     tariff: standardTariff,
+    minPriorityFeeWei: 25_000_000_000n,
     // rpc-amoy.polygon.technology failed its TLS handshake on 2026-09-28; kept as a fallback.
     defaultRpcUrls: [
       'https://polygon-amoy-bor-rpc.publicnode.com',
