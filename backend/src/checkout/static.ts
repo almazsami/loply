@@ -23,7 +23,9 @@ const csp = [
 const types: Record<string, string> = { js: 'text/javascript; charset=utf-8', css: 'text/css; charset=utf-8', svg: 'image/svg+xml', png: 'image/png', ico: 'image/x-icon' }
 
 export function createCheckoutPage(opts: { dir: string }) {
-  const html = readFileSync(resolve(opts.dir, 'index.html'), 'utf8')
+  const index = resolve(opts.dir, 'index.html')
+  // Fails at start if the page was never built, rather than on the first payer.
+  readFileSync(index, 'utf8')
   const page = new Hono()
   page.use(secureHeaders({ contentSecurityPolicy: undefined, xFrameOptions: false, referrerPolicy: 'no-referrer' }))
   page.use(async (c, next) => {
@@ -39,9 +41,10 @@ export function createCheckoutPage(opts: { dir: string }) {
     if (!(await file.exists())) return c.notFound()
     return new Response(file, { headers: { 'Content-Type': types[ext]!, 'Cache-Control': 'public, max-age=300' } })
   })
-  page.get('/:token', (c) => {
+  page.get('/:token', async (c) => {
     c.header('Cache-Control', 'no-store')
-    return c.html(html)
+    // Read per request: a new build is live at once (its asset URLs carry fingerprints).
+    return c.html(await Bun.file(index).text())
   })
   return page
 }

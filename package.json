@@ -5,13 +5,15 @@
   "packageManager": "bun@1.4.2",
   "type": "module",
   "workspaces": [
-    "backend"
+    "backend",
+    "checkout"
   ],
   "scripts": {
     "dev": "bun run --cwd backend dev",
-    "test": "bun run --cwd backend test",
-    "typecheck": "bun run --cwd backend typecheck",
+    "test": "bun run --cwd backend test && bun run --cwd checkout test",
+    "typecheck": "bun run --cwd backend typecheck && bun run --cwd checkout typecheck",
     "confirmations": "bun run --cwd backend confirmations",
-    "ledger": "bun run --cwd backend ledger"
+    "ledger": "bun run --cwd backend ledger",
+    "checkout:build": "bun run --cwd checkout build"
   }
 }
