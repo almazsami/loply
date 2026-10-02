@@ -12,12 +12,13 @@ const prisma = createPrisma(Bun.env.DATABASE_URL!)
 afterAll(() => prisma.$disconnect())
 
 const USDT = '0x00000000000000000000000000000000000000aa'
+const TREASURY = '0x00000000000000000000000000000000000000c1'
 let block = 1n
 
 // The ledger is append-only, so every test gets its own network and merchant instead of cleanup.
 async function setup() {
   const id = `lb-${randomUUID().slice(0, 8)}`
-  const net = { id, tokens: { USDT: { address: USDT, decimals: 6 } }, treasuries: [], payouts: [] } as unknown as Pick<EvmNetwork, 'id' | 'tokens' | 'treasuries' | 'payouts'>
+  const net = { id, tokens: { USDT: { address: USDT, decimals: 6 } }, treasuries: [TREASURY], payouts: [] } as unknown as Pick<EvmNetwork, 'id' | 'tokens' | 'treasuries' | 'payouts'>
   const ledger = createLedger({ prisma, networks: [net], log: () => {} })
   const merchant = await prisma.merchant.create({ data: { name: 'test vpn' } })
   const asset = `${id}:USDT`
@@ -51,7 +52,7 @@ async function setup() {
         mandateId: '1',
         token: USDT,
         amount: '4120000',
-        payload: { chargeRef },
+        payload: { chargeRef, treasury: TREASURY },
       },
     })
     await ledger.postFinalEvents(id)
@@ -170,6 +171,19 @@ test('repeating a reservation that already took the whole balance answers duplic
   expect(await reserve()).toBe('duplicate')
 })
 
+test('the same request id with other terms is refused; another merchant\'s id never collides', async () => {
+  const { ledger, merchant, asset, charge } = await setup()
+  await ledger.amlDecision(await charge(), 'pass')
+  const requestId = randomUUID()
+  await ledger.reservePayout({ requestId, merchantId: merchant.id, asset, amount: 1_000_000n })
+  await expect(ledger.reservePayout({ requestId, merchantId: merchant.id, asset, amount: 2_000_000n })).rejects.toThrow(LedgerStateError)
+  const other = await prisma.merchant.create({ data: { name: 'other' } })
+  // Same id from another merchant is that merchant's own request: here it fails for lack of money,
+  // not as a "duplicate" of the first merchant's reservation.
+  await expect(ledger.reservePayout({ requestId, merchantId: other.id, asset, amount: 1_000_000n })).rejects.toThrow(InsufficientFundsError)
+  await expect(ledger.cancelPayout(other.id, requestId)).rejects.toThrow(LedgerStateError)
+})
+
 test('pending AML money cannot be reserved for a payout', async () => {
   const { ledger, merchant, asset, charge } = await setup()
   await charge()
@@ -185,10 +199,10 @@ test('a reservation is idempotent by request id and can be cancelled once', asyn
   expect(await reserve()).toBe('duplicate')
   expect(await balance(accounts.available(merchant.id, asset))).toBe(2_500_000n)
 
-  expect(await ledger.cancelPayout(requestId)).toBe('done')
-  expect(await ledger.cancelPayout(requestId)).toBe('duplicate')
+  expect(await ledger.cancelPayout(merchant.id, requestId)).toBe('done')
+  expect(await ledger.cancelPayout(merchant.id, requestId)).toBe('duplicate')
   expect(await balance(accounts.available(merchant.id, asset))).toBe(4_000_000n)
   expect(await balance(accounts.payoutReserved(merchant.id, asset))).toBe(0n)
-  await expect(ledger.cancelPayout(randomUUID())).rejects.toThrow(LedgerStateError)
+  await expect(ledger.cancelPayout(merchant.id, randomUUID())).rejects.toThrow(LedgerStateError)
   await balanced()
 })

@@ -79,6 +79,10 @@ export async function writePosting(tx: Tx, p: Posting) {
   })
   const rows = await tx.ledgerAccount.findMany({ where: { code: { in: refs.map((a) => a.code) } } })
   const ids = new Map(rows.map((r) => [r.code, r.id]))
+  // Every account of the posting is locked in id order now (spec §5). The commit-time balance check
+  // locks per entry, in entry order; taking them here first keeps two postings from deadlocking.
+  const accountIds = rows.map((r) => r.id)
+  await tx.$executeRaw`SELECT id FROM ledger_account WHERE id = ANY(${accountIds}::bigint[]) ORDER BY id FOR UPDATE`
   const t = await tx.ledgerTransaction.create({
     data: {
       idempotencyKey: p.idempotencyKey,
@@ -153,6 +157,8 @@ export function createLedger(options: LedgerOptions) {
       where: { network_chargeRef: { network: e.network, chargeRef } },
       include: { ledger: { select: { id: true } } },
     })
+    const treasury = ((e.payload as { treasury?: string }).treasury ?? '').toLowerCase()
+    if (!network(e.network).treasuries.some((t) => t.toLowerCase() === treasury)) return { reason: 'unknown_treasury' as const, intent }
     if (!intent) return { reason: 'no_intent' as const, intent: null }
     if (intent.ledger) return { reason: 'intent_used' as const, intent }
     if (e.mandateId === null || !intent.mandateId.equals(e.mandateId)) return { reason: 'mandate_mismatch' as const, intent }
@@ -250,7 +256,9 @@ export function createLedger(options: LedgerOptions) {
     }
     // More left than the ledger holds: the ledger already disagrees with the chain. No posting; the
     // halt runbook has a person add the compensating entry before clearing the halt.
-    await tx.ledgerIncident.create({ data: { network: e.network, kind: 'unexplained_outflow', chainEventId: e.id, details } })
+    // An outflow larger than the ledger holds stays unposted and halts again after every clearing
+    // until a person adds the compensating entry; its incident is written once.
+    await tx.ledgerIncident.createMany({ data: [{ network: e.network, kind: 'unexplained_outflow', chainEventId: e.id, details }], skipDuplicates: true })
     await tx.chainHalt.createMany({ data: [{ network: e.network, reason: 'unexplained_outflow', details }], skipDuplicates: true })
     log({ level: 'alert', event: 'halted', reason: 'unexplained_outflow', network: e.network, chainEventId: e.id.toString() })
     return 'suspense'
@@ -268,6 +276,7 @@ export function createLedger(options: LedgerOptions) {
     if (n.treasuries.length !== 1) throw new LedgerStateError(`${networkId}: sweep needs exactly one treasury, plan it by hand`)
     if (n.payouts.length === 0) throw new LedgerStateError(`${networkId}: no payout address configured`)
     const asset = assetOf(n, token.address)
+    if (await prisma.chainHalt.findUnique({ where: { network: networkId } })) throw new LedgerStateError(`${networkId} is halted: no sweeps until a person clears it`)
     return prisma.$transaction(async (tx) => {
       // Two planners for the same asset queue up here instead of both planning the same money.
       await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`sweep:${asset}`}))`
@@ -316,8 +325,10 @@ export function createLedger(options: LedgerOptions) {
         { account: accounts.unattributed(asset), side: 'C', amount },
       ],
     })
-    await tx.ledgerIncident.create({
-      data: { network: e.network, kind, chainEventId: e.id, details: { ...details, chainEventId: e.id.toString(), txHash: e.txHash } },
+    // skipDuplicates: a unique conflict must only ever mean "this event is already posted".
+    await tx.ledgerIncident.createMany({
+      data: [{ network: e.network, kind, chainEventId: e.id, details: { ...details, chainEventId: e.id.toString(), txHash: e.txHash } }],
+      skipDuplicates: true,
     })
   }
 
@@ -464,12 +475,14 @@ export function createLedger(options: LedgerOptions) {
    */
   async function reservePayout(input: { requestId: string; merchantId: string; asset: string; amount: bigint }) {
     if (typeof input.amount !== 'bigint' || input.amount <= 0n) throw new RangeError('amount must be a positive bigint')
-    return once(`payout_reserve:${input.requestId}`, async (tx) => {
+    // Request ids come from merchants (stage 5): scoped by merchant, so one cannot collide with another.
+    const key = `payout_reserve:${input.merchantId}:${input.requestId}`
+    const outcome = await once(key, async (tx) => {
       const available = accounts.available(input.merchantId, input.asset)
       const have = (await lockBalances(tx, [available])).get(available.code)!
       if (have < input.amount) throw new InsufficientFundsError(`payout request ${input.requestId}: not enough available`)
       await writePosting(tx, {
-        idempotencyKey: `payout_reserve:${input.requestId}`,
+        idempotencyKey: key,
         kind: 'payout_reserve',
         asset: input.asset,
         details: { requestId: input.requestId, merchantId: input.merchantId },
@@ -479,17 +492,23 @@ export function createLedger(options: LedgerOptions) {
         ],
       })
     })
+    if (outcome === 'duplicate') {
+      // A retry is harmless; the same id with another amount or asset is a client bug, not a retry.
+      const earlier = await prisma.ledgerTransaction.findUniqueOrThrow({ where: { idempotencyKey: key }, include: { entries: true } })
+      const amount = units(earlier.entries.find((x) => x.side === 'C')!.amount)
+      if (earlier.asset !== input.asset || amount !== input.amount) throw new LedgerStateError(`payout request ${input.requestId} exists with other terms`)
+    }
+    return outcome
   }
 
   /** Returns a reservation to available; only for a reservation that exists and was not cancelled. */
-  async function cancelPayout(requestId: string) {
-    return once(`payout_cancel:${requestId}`, async (tx) => {
-      const r = await tx.ledgerTransaction.findUnique({ where: { idempotencyKey: `payout_reserve:${requestId}` }, include: { entries: { include: { account: true } } } })
+  async function cancelPayout(merchantId: string, requestId: string) {
+    return once(`payout_cancel:${merchantId}:${requestId}`, async (tx) => {
+      const r = await tx.ledgerTransaction.findUnique({ where: { idempotencyKey: `payout_reserve:${merchantId}:${requestId}` }, include: { entries: { include: { account: true } } } })
       const credit = r?.entries.find((e) => e.side === 'C')
-      if (!r || !credit?.account.merchantId) throw new LedgerStateError(`no payout reservation ${requestId}`)
-      const merchantId = credit.account.merchantId
+      if (!r || !credit) throw new LedgerStateError(`no payout reservation ${requestId}`)
       await writePosting(tx, {
-        idempotencyKey: `payout_cancel:${requestId}`,
+        idempotencyKey: `payout_cancel:${merchantId}:${requestId}`,
         kind: 'payout_cancel',
         asset: r.asset,
         details: { requestId, merchantId },

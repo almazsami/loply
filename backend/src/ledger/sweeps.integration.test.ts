@@ -49,7 +49,7 @@ async function setup() {
       transactionFee: 100_000n,
       feeBearer: 'customer',
     })
-    const e = await chainEvent('charged', 4_120_000n, { chargeRef }, { mandateId: '1' })
+    const e = await chainEvent('charged', 4_120_000n, { chargeRef, treasury: TREASURY }, { mandateId: '1' })
     await ledger.postFinalEvents(id)
     return (await prisma.ledgerTransaction.findUniqueOrThrow({ where: { chainEventId: e.id } })).id
   }
@@ -157,4 +157,40 @@ test('after a halt in a run, later events wait', async () => {
   })
   expect(await ledger.postFinalEvents(id)).toMatchObject({ halted: true, suspense: 1 })
   expect(await prisma.ledgerIncident.count({ where: { network: id, kind: 'treasury_inflow' } })).toBe(0)
+})
+
+test('a shortfall outflow halts again after every clearing until a person compensates; then it is booked', async () => {
+  const { id, ledger, asset, charge, outflow } = await setup()
+  await charge()
+  const e = await outflow(5_000_000n, STRANGER)
+  expect(await ledger.postFinalEvents(id)).toMatchObject({ halted: true })
+  await prisma.chainHalt.delete({ where: { network: id } })
+  // Cleared without compensating: the same event halts again instead of being skipped.
+  expect(await ledger.postFinalEvents(id)).toMatchObject({ halted: true })
+  expect(await prisma.chainHalt.findUnique({ where: { network: id } })).not.toBeNull()
+  expect(await prisma.ledgerIncident.count({ where: { chainEventId: e.id } })).toBe(1)
+  // The runbook's compensating entry: the missing 0.88 was on the treasury all along.
+  await prisma.$transaction(async (tx) => {
+    const { writePosting } = await import('./ledger')
+    await writePosting(tx, {
+      idempotencyKey: `compensation:${e.id}`,
+      kind: 'compensation',
+      asset,
+      lines: [
+        { account: accounts.incoming(asset), side: 'D', amount: 880_000n },
+        { account: accounts.unattributed(asset), side: 'C', amount: 880_000n },
+      ],
+    })
+  })
+  await prisma.chainHalt.delete({ where: { network: id } })
+  await ledger.postFinalEvents(id)
+  expect(await prisma.ledgerTransaction.count({ where: { chainEventId: e.id } })).toBe(1)
+  expect(await ledger.balance(accounts.unexplainedOutflow(asset).code)).toBe(5_000_000n)
+})
+
+test('no sweep is planned on a halted network', async () => {
+  const { id, ledger, charge } = await setup()
+  await ledger.amlDecision(await charge(), 'pass')
+  await prisma.chainHalt.create({ data: { network: id, reason: 'test', details: {} } })
+  await expect(ledger.planSweep(id, 'USDT')).rejects.toThrow(LedgerStateError)
 })

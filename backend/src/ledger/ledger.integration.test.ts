@@ -11,12 +11,13 @@ const prisma = createPrisma(Bun.env.DATABASE_URL!)
 afterAll(() => prisma.$disconnect())
 
 const USDT = '0x00000000000000000000000000000000000000aa'
+const TREASURY = '0x00000000000000000000000000000000000000c1'
 const OTHER = '0x00000000000000000000000000000000000000bb'
 
 // The ledger is append-only, so every test gets its own network and merchant instead of cleanup.
 async function setup() {
   const id = `lt-${randomUUID().slice(0, 8)}`
-  const net = { id, tokens: { USDT: { address: USDT, decimals: 6 } }, treasuries: [], payouts: [] } as unknown as Pick<EvmNetwork, 'id' | 'tokens' | 'treasuries' | 'payouts'>
+  const net = { id, tokens: { USDT: { address: USDT, decimals: 6 } }, treasuries: [TREASURY], payouts: [] } as unknown as Pick<EvmNetwork, 'id' | 'tokens' | 'treasuries' | 'payouts'>
   const ledger = createLedger({ prisma, networks: [net], log: () => {} })
   const merchant = await prisma.merchant.create({ data: { name: 'test vpn' } })
   const asset = `${id}:USDT`
@@ -29,7 +30,7 @@ let block = 1n
 async function event(
   network: string,
   kind: 'charged' | 'treasury_inflow',
-  fields: { amount: bigint; chargeRef?: string; mandateId?: bigint; token?: string; status?: string },
+  fields: { amount: bigint; chargeRef?: string; mandateId?: bigint; token?: string; status?: string; treasury?: string },
 ) {
   const tx = `0x${randomUUID().replaceAll('-', '')}`
   return prisma.chainEvent.create({
@@ -45,7 +46,7 @@ async function event(
       mandateId: kind === 'charged' ? (fields.mandateId ?? 1n).toString() : null,
       token: fields.token ?? USDT,
       amount: fields.amount.toString(),
-      payload: kind === 'charged' ? { chargeRef: fields.chargeRef } : {},
+      payload: kind === 'charged' ? { chargeRef: fields.chargeRef, treasury: fields.treasury ?? TREASURY } : {},
     },
   })
 }
@@ -159,6 +160,17 @@ test('a charge without an intent, or not matching it, is parked in suspense with
   expect(await ledger.balance(accounts.unattributed(asset).code)).toBe(4_120_000n + 8_240_000n + 4_120_000n)
   // The token-mismatch charge is in its own asset, keyed by the unknown token's address.
   expect(await ledger.balance(accounts.unattributed(`${id}:${OTHER}`).code)).toBe(4_120_000n)
+})
+
+test('a charge to a treasury that is not in our config is not credited', async () => {
+  const { id, ledger, merchant, asset } = await setup()
+  const r = ref()
+  await ledger.createChargeIntent(intent(id, merchant.id, r))
+  await event(id, 'charged', { amount: 4_120_000n, chargeRef: r, treasury: '0x00000000000000000000000000000000000000f1' })
+  expect(await ledger.postFinalEvents(id)).toMatchObject({ posted: 0, suspense: 1 })
+  expect(await ledger.balance(accounts.pendingAml(merchant.id, asset).code)).toBe(0n)
+  const incident = await prisma.ledgerIncident.findFirstOrThrow({ where: { network: id } })
+  expect((incident.details as { reason: string }).reason).toBe('unknown_treasury')
 })
 
 test('one intent pays out once even if the contract emits its chargeRef twice', async () => {

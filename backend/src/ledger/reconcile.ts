@@ -4,7 +4,6 @@ import type { EvmNetwork } from '../chains/networks'
 import type { DbClient } from '../db'
 import { Prisma } from '../generated/prisma/client'
 import { accounts, assetOf } from './accounts'
-import type { Ledger } from './ledger'
 
 /**
  * Daily reconciliation, ledger-and-aml-spec §8. Per asset:
@@ -34,6 +33,7 @@ export type NetworkCheck = {
   assets: AssetCheck[]
 }
 
+/** `ok` only when every network was checked and matched; a network that could not be checked is not ok. */
 export type ReconcileReport = { ok: boolean; unbalancedAssets: string[]; networks: NetworkCheck[] }
 
 /** Every configured provider must answer the same balance; one disagreeing or failing stops the check. */
@@ -61,12 +61,11 @@ export class ChainBalanceUnavailable extends Error {
 
 export async function reconcile(options: {
   prisma: DbClient
-  ledger: Pick<Ledger, 'balance'>
   networks: EvmNetwork[]
   readBalance?: BalanceReader
   log?: (line: Record<string, unknown>) => void
 }): Promise<ReconcileReport> {
-  const { prisma, ledger, networks } = options
+  const { prisma, networks } = options
   const readBalance = options.readBalance ?? readBalanceFromAllProviders
   // Logs carry asset names and outcomes; the amounts go to the incident for a person, not to logs.
   const log = options.log ?? ((line) => console.log(JSON.stringify({ service: 'reconcile', ...line })))
@@ -88,54 +87,82 @@ export async function reconcile(options: {
       report.ok = false
       continue
     }
-    // Cursor first, then the backlog: an event that becomes final in between is past this block.
-    const cursor = await prisma.chainCursor.findUnique({ where: { network_kind: { network: n.id, kind: 'final' } } })
-    if (!cursor) {
+    // One snapshot of the database for the cursor, the backlog and every ledger figure; ledger
+    // figures count only chain events up to the cursor block, the block the chain is read at.
+    const snapshot = await prisma.$transaction(
+      async (tx) => {
+        const cursor = await tx.chainCursor.findUnique({ where: { network_kind: { network: n.id, kind: 'final' } } })
+        if (!cursor) return null
+        const backlog = await tx.chainEvent.count({
+          where: { network: n.id, status: 'final', kind: { in: ['charged', 'treasury_inflow', 'treasury_outflow'] }, blockNumber: { lte: cursor.blockNumber }, ledger: { is: null } },
+        })
+        const at = cursor.blockNumber
+        // bounded: only chain events up to the cursor block, for comparing with the chain at that block.
+        const sum = async (where: Prisma.Sql, bounded = true) => {
+          const [row] = await tx.$queryRaw<{ total: Prisma.Decimal | null }[]>`
+            SELECT SUM(CASE WHEN e.side = a.normal_side THEN e.amount ELSE -e.amount END) AS total
+            FROM ledger_entry e
+            JOIN ledger_account a ON a.id = e.account_id
+            JOIN ledger_transaction t ON t.id = e.transaction_id
+            LEFT JOIN chain_event c ON c.id = t.chain_event_id
+            WHERE ${where} AND (${!bounded} OR c.id IS NULL OR c.block_number <= ${at})`
+          return BigInt((row?.total ?? new Prisma.Decimal(0)).toFixed(0))
+        }
+        const assets = []
+        for (const token of Object.values(n.tokens)) {
+          if (!token) continue
+          const asset = assetOf(n, token.address)
+          assets.push({
+            token: token.address,
+            asset,
+            incoming: await sum(Prisma.sql`a.code = ${accounts.incoming(asset).code}`),
+            quarantine: await sum(Prisma.sql`a.code = ${accounts.quarantine(asset).code}`),
+            payout: await sum(Prisma.sql`a.code = ${accounts.payout(asset).code}`),
+            // A ledger-only rule (spec §8.4), so on the whole ledger in this snapshot: an AML decision
+            // on a later charge is not a chain event and cannot be cut at the block.
+            owedToMerchants: await sum(
+              Prisma.sql`a.asset = ${asset} AND a.merchant_id IS NOT NULL AND (a.code LIKE '%:available' OR a.code LIKE '%:payout_reserved')`,
+              false,
+            ),
+            holdings:
+              (await sum(Prisma.sql`a.code = ${accounts.incoming(asset).code}`, false)) +
+              (await sum(Prisma.sql`a.code = ${accounts.payout(asset).code}`, false)),
+          })
+        }
+        return { block: at, backlog, assets }
+      },
+      { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead, timeout: 30_000 },
+    )
+    if (!snapshot || snapshot.backlog > 0) {
       check.status = 'not_settled'
+      report.ok = false
       continue
     }
-    check.block = cursor.blockNumber
-    const backlog = await prisma.chainEvent.count({
-      where: { network: n.id, status: 'final', kind: { in: ['charged', 'treasury_inflow', 'treasury_outflow'] }, blockNumber: { lte: cursor.blockNumber }, ledger: { is: null } },
-    })
-    if (backlog > 0) {
-      check.status = 'not_settled'
-      continue
-    }
+    check.block = snapshot.block
 
     try {
-      for (const token of Object.values(n.tokens)) {
-        if (!token) continue
-        const asset = assetOf(n, token.address)
+      for (const s of snapshot.assets) {
         const sum = async (holders: readonly Address[]) => {
           let total = 0n
-          for (const h of holders) total += await readBalance(n, token.address, h, cursor.blockNumber)
+          for (const h of holders) total += await readBalance(n, s.token, h, snapshot.block)
           return total
         }
-        const [owed] = await prisma.$queryRaw<{ total: Prisma.Decimal | null }[]>`
-          SELECT SUM(CASE WHEN e.side = a.normal_side THEN e.amount ELSE -e.amount END) AS total
-          FROM ledger_entry e JOIN ledger_account a ON a.id = e.account_id
-          WHERE a.asset = ${asset} AND a.merchant_id IS NOT NULL
-            AND (a.code LIKE '%:available' OR a.code LIKE '%:payout_reserved')`
         const a: AssetCheck = {
-          asset,
-          ledger: {
-            incoming: await ledger.balance(accounts.incoming(asset).code),
-            quarantine: await ledger.balance(accounts.quarantine(asset).code),
-            payout: await ledger.balance(accounts.payout(asset).code),
-            owedToMerchants: BigInt((owed?.total ?? new Prisma.Decimal(0)).toFixed(0)),
-          },
+          asset: s.asset,
+          ledger: { incoming: s.incoming, quarantine: s.quarantine, payout: s.payout, owedToMerchants: s.owedToMerchants },
           chain: { treasury: await sum(n.treasuries), payout: await sum(n.payouts) },
           problems: [],
         }
         if (a.ledger.incoming + a.ledger.quarantine !== a.chain.treasury) a.problems.push('treasury_differs')
         if (a.ledger.payout !== a.chain.payout) a.problems.push('payout_differs')
-        if (a.ledger.owedToMerchants > a.ledger.incoming + a.ledger.payout) a.problems.push('owed_exceeds_holdings')
+        if (s.owedToMerchants > s.holdings) a.problems.push('owed_exceeds_holdings')
         check.assets.push(a)
       }
     } catch (error) {
       if (!(error instanceof ChainBalanceUnavailable)) throw error
       check.status = 'chain_unavailable'
+      // Not a difference, but not a check either: the run is not reported as fine.
+      report.ok = false
       continue
     }
 
@@ -147,7 +174,7 @@ export async function reconcile(options: {
         data: {
           network: n.id,
           kind: 'reconciliation',
-          details: JSON.parse(JSON.stringify({ block: cursor.blockNumber, assets: bad }, (_k, v) => (typeof v === 'bigint' ? v.toString() : v))),
+          details: JSON.parse(JSON.stringify({ block: snapshot.block, assets: bad }, (_k, v) => (typeof v === 'bigint' ? v.toString() : v))),
         },
       })
       log({ level: 'alert', event: 'mismatch', network: n.id, assets: bad.map((b) => ({ asset: b.asset, problems: b.problems })) })

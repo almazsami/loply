@@ -46,7 +46,7 @@ async function setup() {
   async function clearedCharge() {
     const chargeRef = `0x${randomUUID().replaceAll('-', '')}${randomUUID().replaceAll('-', '')}`
     await ledger.createChargeIntent({ network: id, chargeRef, mandateId: 1n, merchantId: merchant.id, token: USDT, amount: 4_120_000n, merchantCredit: 4_000_000n, commission: 20_000n, transactionFee: 100_000n, feeBearer: 'customer' })
-    const e = await event('charged', 4_120_000n, { chargeRef }, { mandateId: '1' })
+    const e = await event('charged', 4_120_000n, { chargeRef, treasury: TREASURY }, { mandateId: '1' })
     chain[TREASURY]! += 4_120_000n
     await ledger.postFinalEvents(id)
     await ledger.amlDecision((await prisma.ledgerTransaction.findUniqueOrThrow({ where: { chainEventId: e.id } })).id, 'pass')
@@ -59,7 +59,7 @@ async function setup() {
     chain[PAYOUT]! += amount
     await ledger.postFinalEvents(id)
   }
-  const run = (readBalance: BalanceReader = reader) => reconcile({ prisma, ledger, networks: [net], readBalance, log: () => {} })
+  const run = (readBalance: BalanceReader = reader) => reconcile({ prisma, networks: [net], readBalance, log: () => {} })
   return { id, ledger, chain, event, cursorAt, clearedCharge, sweep, run, readAt: () => readBlock }
 }
 
@@ -76,6 +76,21 @@ test('a ledger that matches the chain reconciles, read at the final block the le
   expect(check.assets[0]!.chain).toEqual({ treasury: 120_000n, payout: 4_000_000n })
   expect(check.assets[0]!.problems).toEqual([])
   expect(s.readAt()).toBe(block + 10n)
+})
+
+test('events posted after the cursor block do not count against chain balances read at that block', async () => {
+  const s = await setup()
+  await s.clearedCharge()
+  const at = block - 1n // the first charge's block
+  await s.cursorAt(at)
+  // A newer final charge, already in the ledger, but after the block the chain is read at.
+  const before = s.chain[TREASURY]!
+  await s.clearedCharge()
+  const reader: BalanceReader = async (_n, _t, holder) => (holder === TREASURY ? before : 0n)
+  const check = mine(await s.run(reader), s.id)
+  expect(check.assets[0]!.problems).toEqual([])
+  expect(check.status).toBe('ok')
+  expect(check.assets[0]!.ledger.incoming).toBe(4_120_000n)
 })
 
 test('a treasury or payout balance that differs from the ledger is a mismatch with an incident', async () => {
@@ -114,6 +129,7 @@ test('a final event the ledger has not posted yet means "not settled", not a mis
   await s.cursorAt(block + 10n)
   const r = await s.run()
   expect(mine(r, s.id).status).toBe('not_settled')
+  expect(r.ok).toBe(false)
   expect(await prisma.ledgerIncident.count({ where: { network: s.id, kind: 'reconciliation' } })).toBe(0)
 })
 
@@ -125,6 +141,7 @@ test('providers that fail or disagree mean "retry", not a mismatch', async () =>
     throw new ChainBalanceUnavailable('test')
   })
   expect(mine(r, s.id).status).toBe('chain_unavailable')
+  expect(r.ok).toBe(false)
   expect(await prisma.ledgerIncident.count({ where: { network: s.id, kind: 'reconciliation' } })).toBe(0)
 })
 

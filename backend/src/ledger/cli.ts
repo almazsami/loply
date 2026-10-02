@@ -82,7 +82,7 @@ async function main() {
     }
     case 'reconcile': {
       const { reconcile } = await import('./reconcile')
-      const report = await reconcile({ prisma, ledger, networks })
+      const report = await reconcile({ prisma, networks })
       console.log(plain(report))
       if (!report.ok) process.exitCode = 1
       return
