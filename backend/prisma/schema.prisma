@@ -377,3 +377,35 @@ model WebhookEvent {
   @@index([merchantId, createdAt])
   @@map("webhook_event")
 }
+
+/// Delivery state of one webhook event (webhooks-spec §5). Created with the event, in its transaction.
+model WebhookDelivery {
+  eventId        String    @id @map("event_id")
+  merchantId     String    @map("merchant_id")
+  /// pending | delivering | delivered | failed | no_endpoint
+  status         String
+  attempts       Int       @default(0)
+  nextAttemptAt  DateTime  @map("next_attempt_at")
+  lastStatusCode Int?      @map("last_status_code")
+  lastError      String?   @map("last_error")
+  deliveredAt    DateTime? @map("delivered_at")
+  updatedAt      DateTime  @updatedAt @map("updated_at")
+
+  @@index([status, nextAttemptAt])
+  @@index([merchantId])
+  @@map("webhook_delivery")
+}
+
+/// Every attempt, append only: shown to the merchant (webhooks-spec §5).
+model WebhookAttempt {
+  id         BigInt   @id @default(autoincrement())
+  eventId    String   @map("event_id")
+  attempt    Int
+  startedAt  DateTime @map("started_at")
+  durationMs Int      @map("duration_ms")
+  statusCode Int?     @map("status_code")
+  error      String?
+
+  @@unique([eventId, attempt])
+  @@map("webhook_attempt")
+}

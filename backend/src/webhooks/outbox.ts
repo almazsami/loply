@@ -35,5 +35,7 @@ export async function recordEvent(tx: Tx, e: { merchantId: string; type: Webhook
     data: [{ id, merchantId: e.merchantId, type: e.type, dedupKey: e.dedupKey, body, createdAt: now }],
     skipDuplicates: true,
   })
-  return count === 1 ? id : null
+  if (count !== 1) return null
+  await tx.webhookDelivery.create({ data: { eventId: id, merchantId: e.merchantId, status: 'pending', nextAttemptAt: now } })
+  return id
 }

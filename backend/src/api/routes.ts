@@ -8,6 +8,7 @@ import { ApiError, sendError } from './errors'
 import { createMandateRoutes } from './mandates'
 import { createPlanRoutes } from './plans'
 import type { Secrets } from './secrets'
+import { createWebhookRoutes } from './webhooks'
 
 export type MerchantApiOptions = {
   prisma: DbClient
@@ -19,6 +20,8 @@ export type MerchantApiOptions = {
   /** sign_url = this + token (api-spec §3.2). The checkout page itself is stage 5a. */
   checkoutBaseUrl?: string
   now?: () => number
+  /** Testnet: webhooks may go to http://127.0.0.1 (a local receiver). Never on mainnet. */
+  testnet?: boolean
 }
 
 export const defaultCheckoutBaseUrl = 'https://pay.loply.io/m/'
@@ -40,6 +43,8 @@ export function createMerchantApi(opts: MerchantApiOptions) {
     '/mandates',
     createMandateRoutes({ ...opts, chains: opts.chains ?? new Map(), checkoutBaseUrl: opts.checkoutBaseUrl ?? defaultCheckoutBaseUrl }),
   )
+
+  api.route('/webhooks', createWebhookRoutes({ ...opts, testnet: opts.testnet ?? false }))
 
   api.onError((error, c) => {
     if (error instanceof ApiError) return sendError(c, error)

@@ -1,6 +1,7 @@
 // Merchant onboarding by us (owner's decision 2026-10-02). Run from backend/:
 //   bun run merchant init                          create the master key file ~/.loply/secrets.env once
 //   bun run merchant create "<name>" [webhook_url] new merchant; its secrets go to a 0600 file, never to the screen
+//   bun run merchant set-webhook <id> <url|none>   where the merchant's webhooks go
 //   bun run merchant list                          merchants and their key ids
 import { chmodSync, mkdirSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
@@ -42,6 +43,14 @@ async function main() {
       console.log(`merchant ${created.merchantId} created; secrets in ${file} (hand them over, then delete the file)`)
       return
     }
+    if (command === 'set-webhook') {
+      const [id, url] = args
+      if (!id || !url) throw new Error('usage: bun run merchant set-webhook <merchantId> <url|none>')
+      const testnet = loadNetworks(providerEnv()).every((n) => n.testnet)
+      await prisma.merchant.update({ where: { id }, data: { webhookUrl: url === 'none' ? null : checkWebhookUrl(url, testnet) } })
+      console.log('webhook URL updated')
+      return
+    }
     if (command === 'list') {
       const rows = await prisma.merchant.findMany({ include: { keys: true }, orderBy: { createdAt: 'asc' } })
       for (const m of rows) {
@@ -50,7 +59,7 @@ async function main() {
       }
       return
     }
-    throw new Error('usage: bun run merchant <init|create|list> ...')
+    throw new Error('usage: bun run merchant <init|create|set-webhook|list> ...')
   } finally {
     await prisma.$disconnect()
   }
