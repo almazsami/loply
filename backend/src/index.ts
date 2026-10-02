@@ -8,6 +8,7 @@ const app = createApp({
   prisma: runtime.prisma,
   chains: runtime.chains,
   exposeInternal: isLoopbackHost(runtime.env.HOST),
+  merchantApi: runtime.secrets ? { prisma: runtime.prisma, secrets: runtime.secrets } : undefined,
 })
 
 const server = Bun.serve({
@@ -18,6 +19,7 @@ const server = Bun.serve({
 
 console.log(`Backend listening on ${server.url}`)
 console.log(`Networks: ${[...runtime.chains.keys()].join(', ')}`)
+if (!runtime.secrets) console.log('Merchant API off: no LOPLY_SECRETS_KEY (run `bun run merchant init`)')
 
 let shuttingDown = false
 

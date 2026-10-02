@@ -136,15 +136,38 @@ model LedgerEntry {
   @@map("ledger_entry")
 }
 
-/// Minimal for stage 4: the ledger needs to know whose money it is. Stage 5 adds API keys and plans.
+/// Created by us from the command line (owner's decision 2026-10-02); self sign-up comes with the
+/// dashboard (stage 7).
 model Merchant {
-  id        String          @id @default(uuid())
-  name      String
-  createdAt DateTime        @default(now()) @map("created_at")
-  accounts  LedgerAccount[]
-  intents   ChargeIntent[]
+  id                     String           @id @default(uuid())
+  name                   String
+  createdAt              DateTime         @default(now()) @map("created_at")
+  /// Where webhooks go; null = none are sent (events are still recorded).
+  webhookUrl             String?          @map("webhook_url")
+  /// ADR 0002: the on-chain period is the plan period minus this, so a late charge never makes the
+  /// next one impossible. Default 5 days.
+  periodToleranceSeconds Int              @default(432000) @map("period_tolerance_seconds")
+  accounts               LedgerAccount[]
+  intents                ChargeIntent[]
+  keys                   MerchantKey[]
 
   @@map("merchant")
+}
+
+/// A merchant secret by id only: the secret is derived from the master key (src/api/secrets.ts) and
+/// never stored. Up to two live keys per purpose allow rotation without downtime.
+model MerchantKey {
+  id          String    @id
+  merchantId  String    @map("merchant_id")
+  purpose     String // api | webhook
+  /// sha256 of the derived secret, 16 hex: detects a changed master key.
+  fingerprint String
+  createdAt   DateTime  @default(now()) @map("created_at")
+  revokedAt   DateTime? @map("revoked_at")
+  merchant    Merchant  @relation(fields: [merchantId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+
+  @@index([merchantId, purpose])
+  @@map("merchant_key")
 }
 
 /// Written before a charge is sent (keeper, stage 5); the contract echoes `chargeRef` in `Charged`.

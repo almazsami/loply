@@ -5,6 +5,7 @@ import { secureHeaders } from 'hono/secure-headers'
 import type { ChainAdapter } from './chains/adapter'
 import type { EvmNetwork } from './chains/networks'
 import type { DbClient } from './db'
+import { createMerchantApi, type MerchantApiOptions } from './api/routes'
 import { createInternalMandateRoutes } from './http/mandates'
 import { createReadinessProbe } from './http/readiness'
 
@@ -13,13 +14,15 @@ type CreateAppOptions = {
   chains?: Map<string, { adapter: ChainAdapter; network: EvmNetwork }>
   /** Internal routes have no authentication; they exist only while the server is loopback-bound. */
   exposeInternal?: boolean
+  /** The signed merchant API at /v1; absent when no secrets key is configured. */
+  merchantApi?: MerchantApiOptions
 }
 
 export function isLoopbackHost(host: string) {
   return host === '127.0.0.1' || host === 'localhost' || host === '::1'
 }
 
-export function createApp({ prisma, chains = new Map(), exposeInternal = false }: CreateAppOptions) {
+export function createApp({ prisma, chains = new Map(), exposeInternal = false, merchantApi }: CreateAppOptions) {
   const app = new Hono()
 
   app.use(secureHeaders())
@@ -36,6 +39,8 @@ export function createApp({ prisma, chains = new Map(), exposeInternal = false }
       ? c.json({ status: 'ok' }, 200)
       : c.json({ status: 'unavailable' }, 503),
   )
+
+  if (merchantApi) app.route('/v1', createMerchantApi(merchantApi))
 
   if (exposeInternal) {
     app.route('/internal/chain/mandates', createInternalMandateRoutes(chains))
