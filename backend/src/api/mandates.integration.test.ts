@@ -211,7 +211,7 @@ describe('cancelling', () => {
     await s.cancelledOnChain(chainId)
     await s.cancelledOnChain(chainId)
     expect(await s.processor.processNetwork(s.network.id)).toEqual({ cancelled: 1, 'not_active:cancelled': 1 })
-    expect(await prisma.mandate.findUniqueOrThrow({ where: { id: body.mandate_id } })).toMatchObject({ status: 'cancelled', cancelledBy: 'payer', nextChargeAt: null })
+    expect(await prisma.mandate.findUniqueOrThrow({ where: { id: body.mandate_id } })).toMatchObject({ status: 'cancelled', cancelledBy: 'payer_onchain', nextChargeAt: null })
     expect((await s.events()).map((e) => e.type)).toEqual(['mandate.activated', 'mandate.cancelled'])
   })
 

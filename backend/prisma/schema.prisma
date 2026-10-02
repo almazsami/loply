@@ -315,52 +315,54 @@ model PlanPrice {
 /// on-chain mandate only after its terms were checked against the plan (mandate-contract-spec §6a,
 /// rules 4-5). Status is state, not money, so it is updated in place; money stays in the ledger.
 model Mandate {
-  id                 String        @id
-  merchantId         String        @map("merchant_id")
-  planId             String        @map("plan_id")
+  id                 String            @id
+  merchantId         String            @map("merchant_id")
+  planId             String            @map("plan_id")
   /// Internal network id; the API shows the chain. Null until bound when the payer picks it (ADR 0009).
   network            String?
   token              String? // symbol
-  customerRef        String        @map("customer_ref")
-  successUrl         String?       @map("success_url")
+  customerRef        String            @map("customer_ref")
+  successUrl         String?           @map("success_url")
   metadata           Json
   /// pending | active | overdue | blocked | cancelled | exhausted | expired
   status             String
   /// Secret part of sign_url. The chain sees only checkoutRef = sha256 of it.
-  checkoutToken      String        @unique @map("checkout_token")
+  checkoutToken      String            @unique @map("checkout_token")
   /// bytes32, lowercase hex with 0x: what the payer's createMandate must carry.
-  checkoutRef        String        @unique @map("checkout_ref")
-  linkExpiresAt      DateTime      @map("link_expires_at")
+  checkoutRef        String            @unique @map("checkout_ref")
+  linkExpiresAt      DateTime          @map("link_expires_at")
   /// Terms the on-chain mandate must have, frozen at creation (minimal token units, seconds).
   /// Null with the network: filled from the plan's frozen tariff of the network the payer signed on.
-  expectedPrice      Decimal?      @map("expected_price") @db.Decimal(78, 0)
-  expectedCap        Decimal?      @map("expected_cap") @db.Decimal(78, 0)
-  expectedPeriod     Int           @map("expected_period")
-  expectedMaxCycles  Int           @map("expected_max_cycles")
+  expectedPrice      Decimal?          @map("expected_price") @db.Decimal(78, 0)
+  expectedCap        Decimal?          @map("expected_cap") @db.Decimal(78, 0)
+  expectedPeriod     Int               @map("expected_period")
+  expectedMaxCycles  Int               @map("expected_max_cycles")
   /// ADR 0008: the plan's retry_days or the override given with the sign_url, fixed at creation.
-  retryDays          Int           @default(3) @map("retry_days")
+  retryDays          Int               @default(3) @map("retry_days")
   /// Set on activation.
-  chainMandateId     Decimal?      @map("chain_mandate_id") @db.Decimal(78, 0)
+  chainMandateId     Decimal?          @map("chain_mandate_id") @db.Decimal(78, 0)
   /// The mandates contract it was bound on, lowercase. A redeploy starts ids from 1 again, so the id
   /// alone names nothing; the keeper charges only mandates of the contract it is configured for.
-  contractAddress    String?       @map("contract_address")
-  payerAddress       String?       @map("payer_address")
-  activatedAt        DateTime?     @map("activated_at")
+  contractAddress    String?           @map("contract_address")
+  payerAddress       String?           @map("payer_address")
+  activatedAt        DateTime?         @map("activated_at")
   /// Calendar anchor (ADR 0007): due time of cycle n = anchor + (n − anchorCycle) periods. Starts at
   /// the first charge; a payment that succeeds after a refusal moves it to the payment time.
-  billingAnchorAt    DateTime?     @map("billing_anchor_at")
-  billingAnchorCycle Int           @default(0) @map("billing_anchor_cycle")
+  billingAnchorAt    DateTime?         @map("billing_anchor_at")
+  billingAnchorCycle Int               @default(0) @map("billing_anchor_cycle")
   /// The first charge's due time (frozen once bound).
-  firstChargeAt      DateTime?     @map("first_charge_at")
-  nextChargeAt       DateTime?     @map("next_charge_at")
-  chargesDone        Int           @default(0) @map("charges_done")
-  cancelledAt        DateTime?     @map("cancelled_at")
-  cancelledBy        String?       @map("cancelled_by") // merchant | payer
-  createdAt          DateTime      @default(now()) @map("created_at")
-  updatedAt          DateTime      @updatedAt @map("updated_at")
-  merchant           Merchant      @relation(fields: [merchantId], references: [id], onDelete: Restrict, onUpdate: Restrict)
-  plan               Plan          @relation(fields: [planId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  firstChargeAt      DateTime?         @map("first_charge_at")
+  nextChargeAt       DateTime?         @map("next_charge_at")
+  chargesDone        Int               @default(0) @map("charges_done")
+  cancelledAt        DateTime?         @map("cancelled_at")
+  cancelledBy        String?           @map("cancelled_by") // merchant | payer
+  createdAt          DateTime          @default(now()) @map("created_at")
+  updatedAt          DateTime          @updatedAt @map("updated_at")
+  merchant           Merchant          @relation(fields: [merchantId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  plan               Plan              @relation(fields: [planId], references: [id], onDelete: Restrict, onUpdate: Restrict)
   sponsored          SponsoredTx[]
+  cancelChallenges   CancelChallenge[]
+  cancelAttempts     CancelAttempt[]
 
   @@unique([network, contractAddress, chainMandateId])
   @@index([merchantId, createdAt])
@@ -592,4 +594,32 @@ model SponsoredTx {
   @@index([network, status])
   @@index([network, kind, createdAt])
   @@map("sponsored_tx")
+}
+
+/// A one-time message the payer signs to cancel by link (ADR 0005, decision 2): bound to one
+/// subscription, valid for minutes, used once.
+model CancelChallenge {
+  /// bytes32 hex, random: the signed message's nonce.
+  id        String    @id
+  mandateId String    @map("mandate_id")
+  expiresAt DateTime  @map("expires_at")
+  usedAt    DateTime? @map("used_at")
+  createdAt DateTime  @default(now()) @map("created_at")
+  mandate   Mandate   @relation(fields: [mandateId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+
+  @@index([mandateId])
+  @@map("cancel_challenge")
+}
+
+/// Every cancel attempt by link, append only: the address-suffix fallback stops after a few misses.
+model CancelAttempt {
+  id        BigInt   @id @default(autoincrement())
+  mandateId String   @map("mandate_id")
+  method    String // signature | address_suffix
+  ok        Boolean
+  createdAt DateTime @default(now()) @map("created_at")
+  mandate   Mandate  @relation(fields: [mandateId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+
+  @@index([mandateId, method])
+  @@map("cancel_attempt")
 }

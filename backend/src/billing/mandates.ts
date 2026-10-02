@@ -149,6 +149,24 @@ export async function cancelByMerchant(prisma: DbClient, merchantId: string, id:
   })
 }
 
+/**
+ * The payer cancels by link (checkout §6, ADR 0005 decision 2), once the caller has checked who is
+ * asking. Like the merchant's cancel: the backend stops, the chain is untouched (the page offers
+ * the payer to revoke on chain too). Returns null when there is nothing to cancel.
+ */
+export async function cancelByPayerLink(tx: Tx, id: string, view: (m: MandateRow) => Record<string, unknown>) {
+  await tx.$queryRaw`SELECT id FROM mandate WHERE id = ${id} FOR UPDATE`
+  const m = await tx.mandate.findUniqueOrThrow({ where: { id }, include: { plan: true } })
+  if (!['active', 'overdue', 'blocked'].includes(m.status)) return null
+  const cancelled = await tx.mandate.update({
+    where: { id },
+    data: { status: 'cancelled', cancelledAt: new Date(), cancelledBy: 'payer', nextChargeAt: null },
+    include: { plan: true },
+  })
+  await recordEvent(tx, { merchantId: m.merchantId, type: 'mandate.cancelled', dedupKey: `mandate.cancelled:${id}`, data: view(cancelled) })
+  return cancelled
+}
+
 type ChainEventRow = Prisma.ChainEventGetPayload<object>
 
 type CreatedPayload = {
@@ -266,7 +284,8 @@ export function createMandateProcessor(opts: {
     if (!['active', 'overdue'].includes(m.status)) return `not_active:${m.status}`
     const cancelled = await tx.mandate.update({
       where: { id: m.id },
-      data: { status: 'cancelled', cancelledAt: new Date(), cancelledBy: 'payer', nextChargeAt: null },
+      // checkout §6: on chain the payer revoked the mandate itself; by link it is only our record.
+      data: { status: 'cancelled', cancelledAt: new Date(), cancelledBy: 'payer_onchain', nextChargeAt: null },
       include: { plan: true },
     })
     await recordEvent(tx, { merchantId: m.merchantId, type: 'mandate.cancelled', dedupKey: `mandate.cancelled:${m.id}`, data: view(cancelled) })

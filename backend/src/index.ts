@@ -15,6 +15,7 @@ const app = createApp({
     prisma: runtime.prisma,
     networks,
     chains: new Map(networks.filter((n) => n.mandates).map((n) => [n.id, createCheckoutChain(n)])),
+    checkoutBaseUrl: runtime.env.LOPLY_CHECKOUT_URL,
   },
   merchantApi: runtime.secrets ? { prisma: runtime.prisma, secrets: runtime.secrets, networks: [...runtime.chains.values()].map((c) => c.network), chains: runtime.chains, checkoutBaseUrl: runtime.env.LOPLY_CHECKOUT_URL, testnet: runtime.chains.size > 0 && [...runtime.chains.values()].every((c) => c.network.testnet) } : undefined,
 })

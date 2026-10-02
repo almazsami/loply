@@ -37,6 +37,8 @@ export type CheckoutChain = {
   payerGas(payer: Address, terms: Terms, needsApprove: boolean): Promise<{ wei: bigint } | { revert: string }>
   /** A contract wallet (or an EIP-7702 account): its signature is judged by the dry run, not by recovery. */
   hasCode(address: Address): Promise<boolean>
+  /** EIP-712 signature check that also asks contract wallets (EIP-1271); never throws on a bad signature. */
+  verifyTyped(params: Parameters<PublicClient['verifyTypedData']>[0]): Promise<boolean>
 }
 
 export function rpcClient(network: EvmNetwork): PublicClient {
@@ -89,6 +91,14 @@ export function createCheckoutChain(network: EvmNetwork, client: PublicClient = 
     async hasCode(address) {
       const code = await client.getCode({ address })
       return code !== undefined && code !== '0x'
+    },
+
+    async verifyTyped(params) {
+      try {
+        return await client.verifyTypedData(params)
+      } catch {
+        return false
+      }
     },
   }
 }

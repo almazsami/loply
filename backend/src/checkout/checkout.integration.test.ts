@@ -225,3 +225,91 @@ describe('POST /checkout/{token}/gas (BNB, ADR 0005)', () => {
     expect(await prisma.sponsoredTx.count({ where: { mandate: { checkoutToken: { in: [token, c.token, sp.token] } } } })).toBe(0)
   })
 })
+
+describe('cancel by link (checkout §6, ADR 0005 decision 2)', () => {
+  /** A live subscription signed by a fresh wallet through the page's own terms. */
+  async function subscribed(s: Awaited<ReturnType<typeof setup>>) {
+    const { id, token } = await s.link()
+    const [offer] = (await (await s.page(token)).json()).offers
+    const p = await s.wallet(10n * ONE)
+    const t = offer.sign.terms
+    await p.send(d.f.token, d.tokenAbi, 'approve', [d.f.mandates, 2n ** 255n])
+    await p.send(d.f.mandates, d.mandatesAbi, 'createMandate', [t.token, BigInt(t.price), BigInt(t.capPerPeriod), t.period, t.maxCycles, t.expiry, t.checkoutRef as Hex])
+    await s.w.worker()
+    expect((await prisma.mandate.findUniqueOrThrow({ where: { id } })).status).toBe('active')
+    return { id, token, account: p.account }
+  }
+  const post = (s: Awaited<ReturnType<typeof setup>>, path: string, body?: unknown) =>
+    s.app.request(path, { method: 'POST', body: body === undefined ? undefined : JSON.stringify(body), headers: { 'content-type': 'application/json' } })
+  const challenge = async (s: Awaited<ReturnType<typeof setup>>, token: string) => (await post(s, `/checkout/${token}/cancel/challenge`)).json()
+  const sign = (account: { signTypedData: (a: never) => Promise<Hex> }, c: any) =>
+    account.signTypedData({ domain: c.domain, types: c.types, primaryType: c.primaryType, message: { ...c.message, expires: BigInt(c.message.expires) } } as never)
+
+  test('the wallet signs a one-time message: cancelled by the payer, the merchant hears once', async () => {
+    const s = await setup()
+    const sub = await subscribed(s)
+    const c = await challenge(s, sub.token)
+    expect(c.message).toMatchObject({ action: 'Cancel subscription', subscription: sub.id, plan: 'VPN' })
+    expect(c.domain).toEqual({ name: 'Loply', version: '1', chainId: s.network.chainId })
+    const res = await post(s, `/checkout/${sub.token}/cancel`, { nonce: c.message.nonce, signature: await sign(sub.account, c) })
+    expect(res.status).toBe(200)
+    expect(await prisma.mandate.findUniqueOrThrow({ where: { id: sub.id } })).toMatchObject({ status: 'cancelled', cancelledBy: 'payer', nextChargeAt: null })
+    const events = await prisma.webhookEvent.findMany({ where: { type: 'mandate.cancelled', dedupKey: `mandate.cancelled:${sub.id}` } })
+    expect(events).toHaveLength(1)
+    expect(JSON.parse(events[0]!.body).data.cancelled_by).toBe('payer')
+    expect((await (await s.page(sub.token)).json()).subscription).toMatchObject({ cancelled_by: 'payer' })
+  })
+
+  test('a stranger signature, a used, expired or foreign message cancel nothing', async () => {
+    const s = await setup()
+    const sub = await subscribed(s)
+    const other = await subscribed(s)
+    const stranger = privateKeyToAccount(generatePrivateKey())
+    const code = async (body: unknown) => (await (await post(s, `/checkout/${sub.token}/cancel`, body)).json()).error?.code
+    const c = await challenge(s, sub.token)
+    expect(await code({ nonce: c.message.nonce, signature: await sign(stranger, c) })).toBe('bad_signature')
+    const foreign = await challenge(s, other.token)
+    expect(await code({ nonce: foreign.message.nonce, signature: await sign(sub.account, foreign) })).toBe('bad_challenge')
+    expect(await code({ nonce: `0x${'ab'.repeat(32)}`, signature: await sign(sub.account, c) })).toBe('bad_challenge')
+    const old = await challenge(s, sub.token)
+    await prisma.$executeRaw`ALTER TABLE cancel_challenge DISABLE TRIGGER cancel_challenge_once`
+    try {
+      await prisma.cancelChallenge.update({ where: { id: old.message.nonce }, data: { expiresAt: new Date(Date.now() - 1000) } })
+    } finally {
+      await prisma.$executeRaw`ALTER TABLE cancel_challenge ENABLE TRIGGER cancel_challenge_once`
+    }
+    expect(await code({ nonce: old.message.nonce, signature: await sign(sub.account, old) })).toBe('bad_challenge')
+    expect((await prisma.mandate.findUniqueOrThrow({ where: { id: sub.id } })).status).toBe('active')
+    expect((await prisma.mandate.findUniqueOrThrow({ where: { id: other.id } })).status).toBe('active')
+  })
+
+  test('the address suffix works, case aside; five misses lock it for good, the signature still works', async () => {
+    const s = await setup()
+    const sub = await subscribed(s)
+    const suffix = sub.account.address.slice(-6)
+    const wrong = suffix === '000000' ? '111111' : '000000'
+    const code = async (body: unknown) => (await (await post(s, `/checkout/${sub.token}/cancel`, body)).json()).error?.code
+    for (let i = 0; i < 4; i++) expect(await code({ address_suffix: wrong })).toBe('wrong_suffix')
+    expect(await code({ address_suffix: wrong })).toBe('suffix_locked')
+    expect(await code({ address_suffix: suffix })).toBe('suffix_locked')
+    expect((await prisma.mandate.findUniqueOrThrow({ where: { id: sub.id } })).status).toBe('active')
+    const c = await challenge(s, sub.token)
+    expect((await post(s, `/checkout/${sub.token}/cancel`, { nonce: c.message.nonce, signature: await sign(sub.account, c) })).status).toBe(200)
+
+    const second = await subscribed(s)
+    expect((await post(s, `/checkout/${second.token}/cancel`, { address_suffix: second.account.address.slice(-6).toUpperCase() })).status).toBe(200)
+    expect(await prisma.mandate.findUniqueOrThrow({ where: { id: second.id } })).toMatchObject({ status: 'cancelled', cancelledBy: 'payer' })
+  })
+
+  test('nothing to cancel on a link nobody signed; attempts are history', async () => {
+    const s = await setup()
+    const { id, token } = await s.link()
+    expect((await (await post(s, `/checkout/${token}/cancel/challenge`)).json()).error.code).toBe('not_cancellable')
+    expect((await (await post(s, `/checkout/${token}/cancel`, { address_suffix: 'abcdef' })).json()).error.code).toBe('not_cancellable')
+    const sub = await subscribed(s)
+    await post(s, `/checkout/${sub.token}/cancel`, { address_suffix: 'zzzzzz' })
+    await post(s, `/checkout/${sub.token}/cancel`, { address_suffix: sub.account.address.slice(-6) === '000000' ? '111111' : '000000' })
+    await expect(Promise.resolve(prisma.cancelAttempt.deleteMany({ where: { mandateId: sub.id } }))).rejects.toThrow()
+    expect(id).toBeTruthy()
+  })
+})

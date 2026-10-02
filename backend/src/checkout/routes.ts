@@ -7,7 +7,9 @@ import { formatUnits } from '../billing/pricing'
 import type { EvmNetwork } from '../chains/networks'
 import type { DbClient } from '../db'
 import { Prisma } from '../generated/prisma/client'
+import { defaultCheckoutBaseUrl } from '../api/routes'
 import type { CheckoutChain, Terms } from './chain'
+import { cancelByLink, cancelSchema, createCancelChallenge } from './cancel'
 import { findByToken, offersOf, offerView, pageView, visibleStatus } from './page'
 import { gasSchema, requestGasGrant, requestSponsoredMandate, SponsorRefusal, sponsorSchema } from './sponsor-request'
 
@@ -24,6 +26,8 @@ export type CheckoutOptions = {
   chains: Map<string, CheckoutChain>
   now?: () => Date
   limits?: { perIpPerMinute?: number; perLinkPerMinute?: number }
+  /** sign_url base, as the merchant API builds it: webhooks sent from here carry the same link. */
+  checkoutBaseUrl?: string
 }
 
 /** Gas the payer must hold over the estimate: prices move between the check and the signature. */
@@ -149,6 +153,35 @@ export function createCheckoutRoutes(opts: CheckoutOptions) {
     }
   })
 
+  /** checkout §6: a one-time message for the wallet to sign. */
+  routes.post('/:token/cancel/challenge', async (c) => {
+    const m = await findByToken(prisma, c.req.param('token'))
+    if (!m) return notFound(c)
+    try {
+      return c.json(await createCancelChallenge(prisma, m, networks, now()))
+    } catch (error) {
+      if (error instanceof SponsorRefusal) return c.json({ error: { code: error.code, message: refusalText[error.code] ?? error.code } }, error.status)
+      throw error
+    }
+  })
+
+  routes.post('/:token/cancel', async (c) => {
+    const m = await findByToken(prisma, c.req.param('token'))
+    if (!m) return notFound(c)
+    const parsed = cancelSchema.safeParse(await c.req.json().catch(() => null))
+    if (!parsed.success) return c.json({ error: { code: 'invalid_request', message: 'A signature or the last six characters of the wallet address are required' } }, 400)
+    try {
+      const cancelled = await cancelByLink({ ...opts, checkoutBaseUrl: opts.checkoutBaseUrl ?? defaultCheckoutBaseUrl }, m, parsed.data, now())
+      if (!cancelled) return c.json({ error: { code: 'not_cancellable', message: refusalText.not_cancellable } }, 409)
+      return c.json({ status: 'cancelled' })
+    } catch (error) {
+      if (error instanceof SponsorRefusal) return c.json({ error: { code: error.code, message: refusalText[error.code] ?? error.code } }, error.status)
+      // A used challenge (the database refuses a second use): the first request won.
+      if (error instanceof Error && /is used or frozen/.test(error.message)) return c.json({ error: { code: 'bad_challenge', message: refusalText.bad_challenge } }, 422)
+      throw error
+    }
+  })
+
   routes.notFound((c) => notFound(c))
   return routes
 }
@@ -178,6 +211,10 @@ const refusalText: Record<string, string> = {
   simulation_failed: 'The wallet would refuse this subscription; nothing was sent',
   gas_not_needed: 'The wallet already holds enough for the network fee',
   gas_too_expensive: 'The network fee is unusually high right now; top up the wallet yourself or try later',
+  not_cancellable: 'This subscription is not active',
+  suffix_locked: 'Too many wrong attempts; confirm with the wallet signature instead',
+  wrong_suffix: 'These are not the last six characters of the wallet address',
+  bad_challenge: 'This confirmation is used or expired; start again',
 }
 
 function notFound(c: Context) {
