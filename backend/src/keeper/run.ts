@@ -72,7 +72,7 @@ async function main() {
         // A pass: settle what is in flight, then send while there is something due.
         for (let step = 0; step < 20 && !stopping; step++) {
           const r = await keeper.tick()
-          if (once || 'halted' in r || 'attempted' in r) console.log(JSON.stringify({ service: 'keeper', network: networks[i]!.id, ...r }))
+          if (once || 'halted' in r || ('attempted' in r && r.attempted !== null)) console.log(JSON.stringify({ service: 'keeper', network: networks[i]!.id, ...r }))
           if ('halted' in r || ('attempted' in r && r.attempted === null)) break
           if ('inFlight' in r) await Bun.sleep(1_000)
         }
