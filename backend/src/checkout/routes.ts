@@ -9,7 +9,7 @@ import type { DbClient } from '../db'
 import { Prisma } from '../generated/prisma/client'
 import type { CheckoutChain, Terms } from './chain'
 import { findByToken, offersOf, offerView, pageView, visibleStatus } from './page'
-import { requestSponsoredMandate, SponsorRefusal, sponsorSchema } from './sponsor-request'
+import { gasSchema, requestGasGrant, requestSponsoredMandate, SponsorRefusal, sponsorSchema } from './sponsor-request'
 
 /**
  * The payer's side (docs/specs/checkout.md): public, no API key. The link token is the only
@@ -107,6 +107,13 @@ export function createCheckoutRoutes(opts: CheckoutOptions) {
       permit_nonce: state.permitNonce?.toString() ?? null,
       problems,
       ready: problems.length === 0,
+      /** ADR 0005: offer the button only where it may help and has not been used. */
+      gas_grant:
+        !sponsored && problems.includes('insufficient_gas') && !problems.includes('insufficient_balance')
+          ? (await prisma.sponsoredTx.findFirst({ where: { mandateId: m.id, kind: 'gas_grant' } }))
+            ? 'used'
+            : 'available'
+          : null,
     })
   })
 
@@ -122,6 +129,22 @@ export function createCheckoutRoutes(opts: CheckoutOptions) {
     } catch (error) {
       if (error instanceof SponsorRefusal) return c.json({ error: { code: error.code, message: refusalText[error.code] ?? error.code } }, error.status)
       if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002') return c.json({ error: { code: 'in_progress', message: refusalText.in_progress } }, 409)
+      throw error
+    }
+  })
+
+  /** BNB (ADR 0005): once per link, a little native coin so the payer can sign themselves. */
+  routes.post('/:token/gas', async (c) => {
+    const m = await findByToken(prisma, c.req.param('token'))
+    if (!m) return notFound(c)
+    const parsed = gasSchema.safeParse(await c.req.json().catch(() => null))
+    if (!parsed.success) return c.json({ error: { code: 'invalid_request', message: 'network, token and payer are required' } }, 400)
+    try {
+      const row = await requestGasGrant(opts, m, parsed.data, now())
+      return c.json({ status: row.status }, 202)
+    } catch (error) {
+      if (error instanceof SponsorRefusal) return c.json({ error: { code: error.code, message: refusalText[error.code] ?? error.code } }, error.status)
+      if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002') return c.json({ error: { code: 'already_granted', message: refusalText.already_granted } }, 409)
       throw error
     }
   })
@@ -150,6 +173,11 @@ const refusalText: Record<string, string> = {
   too_many_attempts: 'Too many attempts for this link; ask the merchant for a new one',
   daily_limit: 'Too many sign-ups today; try again tomorrow or pay the network fee yourself',
   chain_unavailable: 'The network does not answer; try again in a minute',
+  not_needed_here: 'On this network we pay the network fee ourselves',
+  already_granted: 'The network fee was already sent once for this link',
+  simulation_failed: 'The wallet would refuse this subscription; nothing was sent',
+  gas_not_needed: 'The wallet already holds enough for the network fee',
+  gas_too_expensive: 'The network fee is unusually high right now; top up the wallet yourself or try later',
 }
 
 function notFound(c: Context) {

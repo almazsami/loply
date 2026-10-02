@@ -31,8 +31,11 @@ export type TokenConfig = {
  */
 export type CheckoutGas = 'payer' | 'sponsored'
 
-/** Daily ceilings of what checkout spends on customers' gas (ADR 0005), counted in actions. */
-export type SponsorLimits = { perMerchantPerDay: number; perDay: number }
+/**
+ * Daily ceilings of what checkout spends on customers' gas (ADR 0005), counted in actions, and the
+ * most one gas top-up may send, in wei: a gas price spike must not turn the button into a faucet.
+ */
+export type SponsorLimits = { perMerchantPerDay: number; perDay: number; maxGrantWei: bigint }
 
 /**
  * Tariff of one network, ADR 0004: `commission` = price × commissionPpm / 1e6, rounded up to a whole
@@ -86,7 +89,9 @@ export type EvmNetwork = {
   sponsorLimits: SponsorLimits
 }
 
-const standardSponsorLimits: SponsorLimits = { perMerchantPerDay: 200, perDay: 2_000 }
+// 0.0002 of the native coin: approve + createMandate (~47k + ~121k gas, gas-report.md) at up to
+// ~1.2 gwei. Above that the button refuses and the payer tops up themselves; raise it here if needed.
+const standardSponsorLimits: SponsorLimits = { perMerchantPerDay: 200, perDay: 2_000, maxGrantWei: 200_000_000_000_000n }
 
 const catalog: Record<NetworkId, Omit<EvmNetwork, 'rpcUrls'> & { defaultRpcUrls: string[] }> = {
   bsc: {
@@ -286,8 +291,8 @@ export function validateNetwork(network: EvmNetwork): EvmNetwork {
     throw new NetworkConfigError(`${network.id}: capMultiplierBps must be 10000..50000, as in the contract`)
   }
   const l = network.sponsorLimits
-  if (!Number.isInteger(l.perMerchantPerDay) || !Number.isInteger(l.perDay) || l.perMerchantPerDay < 0 || l.perDay < l.perMerchantPerDay) {
-    throw new NetworkConfigError(`${network.id}: sponsorLimits must be integers, perDay >= perMerchantPerDay >= 0`)
+  if (!Number.isInteger(l.perMerchantPerDay) || !Number.isInteger(l.perDay) || l.perMerchantPerDay < 0 || l.perDay < l.perMerchantPerDay || l.maxGrantWei < 0n) {
+    throw new NetworkConfigError(`${network.id}: sponsorLimits must be integers, perDay >= perMerchantPerDay >= 0, maxGrantWei >= 0`)
   }
   return {
     ...network,

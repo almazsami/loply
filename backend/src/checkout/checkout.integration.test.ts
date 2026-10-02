@@ -8,6 +8,8 @@ import type { EvmNetwork } from '../chains/networks'
 import { createPrisma } from '../db'
 import { deployWorld } from '../keeper/anvil-world'
 import { createCheckoutChain } from './chain'
+import { createSponsor } from './sponsor'
+import { createSponsorWriter } from './sponsor-writer'
 
 // The payer's checkout API (docs/specs/checkout.md §4-§6) against the real contract on anvil: what
 // the page shows, the free checks before a signature, and that the terms it hands out are exactly
@@ -22,9 +24,9 @@ afterAll(async () => {
   await prisma.$disconnect()
 })
 
-async function setup(opts: { gas?: EvmNetwork['checkoutGas']; limits?: { perIpPerMinute?: number; perLinkPerMinute?: number } } = {}) {
+async function setup(opts: { gas?: EvmNetwork['checkoutGas']; limits?: { perIpPerMinute?: number; perLinkPerMinute?: number }; maxGrantWei?: bigint } = {}) {
   const w = await d.world()
-  const network = { ...w.network, checkoutGas: opts.gas ?? w.network.checkoutGas }
+  const network = { ...w.network, checkoutGas: opts.gas ?? w.network.checkoutGas, sponsorLimits: { ...w.network.sponsorLimits, maxGrantWei: opts.maxGrantWei ?? 10n ** 17n } }
   const app = createApp({ prisma, checkout: { prisma, networks: [network], chains: new Map([[network.id, createCheckoutChain(network)]]), limits: opts.limits } })
   const link = async (extra: Record<string, unknown> = {}) => {
     const md = await w.call('POST', '/v1/mandates', { plan_id: w.plan.plan_id, customer_ref: 'tg_page', ...extra })
@@ -41,7 +43,11 @@ async function setup(opts: { gas?: EvmNetwork['checkoutGas']; limits?: { perIpPe
       d.f.node.send(d.f.node.wallet(account as never).writeContract({ address, abi, functionName, args } as never))
     return { account, send }
   }
-  return { w, network, app, link, page, check, wallet }
+  const gas = (token: string, body: unknown) => app.request(`/checkout/${token}/gas`, { method: 'POST', body: JSON.stringify(body), headers: { 'content-type': 'application/json' } })
+  const sponsorKey = generatePrivateKey()
+  await d.f.node.testClient.setBalance({ address: privateKeyToAccount(sponsorKey).address, value: 10n ** 18n })
+  const sponsor = createSponsor({ prisma, network, writer: createSponsorWriter(network, sponsorKey), log: () => {} })
+  return { w, network, app, link, page, check, wallet, gas, sponsor }
 }
 
 describe('GET /checkout/{token}', () => {
@@ -167,5 +173,55 @@ describe('the page terms are what the backend binds', () => {
     expect(body.subscription).toMatchObject({ network: 'bsc', token: 'USDT', charges_done: 0 })
     expect(body.subscription.payer).toBe(`${p.account.address.slice(0, 6)}…`)
     expect(JSON.stringify(body).toLowerCase()).not.toContain(p.account.address.slice(-6).toLowerCase())
+  })
+})
+
+describe('POST /checkout/{token}/gas (BNB, ADR 0005)', () => {
+  test('tokens but no gas: one top-up of the estimate x 1.5, then the payer signs themselves', async () => {
+    const s = await setup()
+    const { id, token } = await s.link()
+    const p = await s.wallet(10n * ONE)
+    await d.f.node.testClient.setBalance({ address: p.account.address, value: 0n })
+    const before = await (await s.check(token, { network: 'bsc', token: 'USDT', payer: p.account.address })).json()
+    expect(before).toMatchObject({ problems: ['insufficient_gas'], gas_grant: 'available' })
+
+    expect((await s.gas(token, { network: 'bsc', token: 'USDT', payer: p.account.address })).status).toBe(202)
+    expect((await (await s.gas(token, { network: 'bsc', token: 'USDT', payer: p.account.address })).json()).error.code).toBe('already_granted')
+    for (let i = 0; i < 4; i++) await s.sponsor.tick()
+    const row = await prisma.sponsoredTx.findFirstOrThrow({ where: { mandateId: id, kind: 'gas_grant' } })
+    expect(row.status).toBe('mined')
+    expect(await d.f.node.publicClient.getBalance({ address: p.account.address })).toBe(BigInt(row.valueWei!.toFixed(0)))
+    expect(BigInt(row.valueWei!.toFixed(0))).toBe((BigInt(before.native.needed_wei) * 10_000n) / 15_000n * 15_000n / 10_000n)
+
+    const after = await (await s.check(token, { network: 'bsc', token: 'USDT', payer: p.account.address })).json()
+    expect(after.ready).toBe(true)
+    const [offer] = (await (await s.page(token)).json()).offers
+    const t = offer.sign.terms
+    await p.send(d.f.token, d.tokenAbi, 'approve', [d.f.mandates, 2n ** 255n])
+    await p.send(d.f.mandates, d.mandatesAbi, 'createMandate', [t.token, BigInt(t.price), BigInt(t.capPerPeriod), t.period, t.maxCycles, t.expiry, t.checkoutRef as Hex])
+    await s.w.worker()
+    expect((await prisma.mandate.findUniqueOrThrow({ where: { id } })).status).toBe('active')
+  })
+
+  test('no top-up for an empty wallet, a wallet that has gas, a costly moment or a sponsored network', async () => {
+    const s = await setup()
+    const { token } = await s.link()
+    const empty = await s.wallet()
+    await d.f.node.testClient.setBalance({ address: empty.account.address, value: 0n })
+    const code = async (who: string, sx = s, tk = token) => (await (await sx.gas(tk, { network: 'bsc', token: 'USDT', payer: who })).json()).error?.code
+    expect(await code(empty.account.address)).toBe('insufficient_balance')
+    const rich = await s.wallet(10n * ONE)
+    expect(await code(rich.account.address)).toBe('gas_not_needed')
+
+    const costly = await setup({ maxGrantWei: 1n })
+    const c = await costly.link()
+    const poor = await costly.wallet(10n * ONE)
+    await d.f.node.testClient.setBalance({ address: poor.account.address, value: 0n })
+    expect(await code(poor.account.address, costly, c.token)).toBe('gas_too_expensive')
+
+    const sponsored = await setup({ gas: 'sponsored' })
+    const sp = await sponsored.link()
+    expect(await code(poor.account.address, sponsored, sp.token)).toBe('not_needed_here')
+    expect(await prisma.sponsoredTx.count({ where: { mandate: { checkoutToken: { in: [token, c.token, sp.token] } } } })).toBe(0)
   })
 })

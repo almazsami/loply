@@ -135,3 +135,70 @@ export async function requestSponsoredMandate(opts: { prisma: DbClient; networks
     })
   })
 }
+
+export const gasSchema = z
+  .object({
+    network: z.enum(['bsc', 'polygon']),
+    token: z.enum(['USDT', 'USDC']),
+    payer: z.string().refine((a) => isAddress(a, { strict: false })),
+  })
+  .strict()
+
+/** Over the estimate: the payer's own transactions must still fit if the price moves a little. */
+const grantMarginBps = 15_000n
+
+/**
+ * BNB Chain (ADR 0005): the payer signs themselves, and may ask once per link for the native coin
+ * to do it. Only to a wallet that already holds the first payment and lacks the gas for it, for
+ * the estimate × 1.5, under a hard ceiling and the daily caps.
+ */
+export async function requestGasGrant(opts: { prisma: DbClient; networks: EvmNetwork[]; chains: Map<string, CheckoutChain> }, m: MandateRow, body: z.infer<typeof gasSchema>, now: Date) {
+  const { prisma } = opts
+  if (visibleStatus(m, now) !== 'pending') throw new SponsorRefusal(409, 'not_pending')
+  const offer = offersOf(m, opts.networks).find((o) => o.network.chain === body.network && o.price.token === body.token)
+  const chain = offer && opts.chains.get(offer.network.id)
+  if (!offer || !chain) throw new SponsorRefusal(422, 'offer_not_available')
+  if (offer.network.checkoutGas !== 'payer') throw new SponsorRefusal(422, 'not_needed_here')
+  if (await prisma.chainHalt.findUnique({ where: { network: offer.network.id } })) throw new SponsorRefusal(409, 'network_paused')
+  if (await prisma.sponsoredTx.findFirst({ where: { mandateId: m.id, kind: 'gas_grant' } })) throw new SponsorRefusal(409, 'already_granted')
+
+  const payer = getAddress(body.payer)
+  const view = offerView(m, offer.price, offer.network, now, false)
+  const amount = BigInt(offer.price.amount.toFixed(0))
+  let state
+  let gas
+  try {
+    state = await chain.payerState(payer, view.token_address, false)
+    const terms = { ...view.sign.terms, price: BigInt(view.sign.terms.price), capPerPeriod: BigInt(view.sign.terms.capPerPeriod) }
+    gas = await chain.payerGas(payer, terms, state.allowance < amount)
+  } catch {
+    throw new SponsorRefusal(503, 'chain_unavailable')
+  }
+  if (state.balance < amount) throw new SponsorRefusal(422, 'insufficient_balance')
+  if ('revert' in gas) throw new SponsorRefusal(422, 'simulation_failed')
+  const value = (gas.wei * grantMarginBps) / 10_000n
+  if (state.native >= value) throw new SponsorRefusal(409, 'gas_not_needed')
+  if (value > offer.network.sponsorLimits.maxGrantWei) throw new SponsorRefusal(422, 'gas_too_expensive')
+
+  return prisma.$transaction(async (tx) => {
+    await tx.$queryRaw`SELECT id FROM mandate WHERE id = ${m.id} FOR UPDATE`
+    const dayStart = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()))
+    const counted = { network: offer.network.id, kind: 'gas_grant', createdAt: { gte: dayStart }, status: { not: 'rejected' } }
+    const [merchantToday, allToday] = await Promise.all([tx.sponsoredTx.count({ where: { ...counted, merchantId: m.merchantId } }), tx.sponsoredTx.count({ where: counted })])
+    if (merchantToday >= offer.network.sponsorLimits.perMerchantPerDay || allToday >= offer.network.sponsorLimits.perDay) throw new SponsorRefusal(429, 'daily_limit')
+    // The unique (mandate, kind, attempt) makes "once per link" hold even against a race.
+    return tx.sponsoredTx.create({
+      data: {
+        mandateId: m.id,
+        merchantId: m.merchantId,
+        network: offer.network.id,
+        kind: 'gas_grant',
+        attempt: 1,
+        payer: payer.toLowerCase(),
+        request: { estimate_wei: gas.wei.toString() },
+        status: 'requested',
+        valueWei: value.toString(),
+      },
+    })
+  })
+}

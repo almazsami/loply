@@ -173,7 +173,7 @@ describe('sponsored checkout', () => {
 
   test('the daily ceilings hold: per merchant, and for the whole network', async () => {
     const counted = { network: d.f.network.id, kind: 'sponsor_mandate', status: { not: 'rejected' } }
-    const perMerchant = await setup({ limits: { perMerchantPerDay: 1, perDay: 1_000 } })
+    const perMerchant = await setup({ limits: { perMerchantPerDay: 1, perDay: 1_000, maxGrantWei: 0n } })
     const a = await perMerchant.link()
     const b = await perMerchant.link()
     expect((await perMerchant.post(a.token, await signed(await payer(), (await perMerchant.page(a.token)).offers[0]))).status).toBe(202)
@@ -182,7 +182,7 @@ describe('sponsored checkout', () => {
 
     // Another merchant, but the network has had its fill today.
     const today = await prisma.sponsoredTx.count({ where: counted })
-    const network = await setup({ limits: { perMerchantPerDay: 100, perDay: today } })
+    const network = await setup({ limits: { perMerchantPerDay: 100, perDay: today, maxGrantWei: 0n } })
     const c = await network.link()
     expect((await (await network.post(c.token, await signed(await payer(), (await network.page(c.token)).offers[0]))).json()).error.code).toBe('daily_limit')
   })
