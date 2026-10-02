@@ -86,7 +86,9 @@ contract TestnetScriptsTest is Test {
         vm.chainId(97);
         (LoplyMandates mandates, TestUSD token) = _deploy();
         uint256 id = mandateScript.create(payerKey, mandates, token);
-        vm.expectRevert(abi.encodeWithSelector(TestCharge.ChargeWouldFail.selector, LoplyMandates.Reason.AmountAboveCap));
+        vm.expectRevert(
+            abi.encodeWithSelector(TestCharge.ChargeWouldFail.selector, LoplyMandates.Reason.AmountAboveCap)
+        );
         chargeScript.charge(keeperKey, mandates, id, 9e6, "ref");
     }
 
@@ -111,5 +113,31 @@ contract TestnetScriptsTest is Test {
         vm.chainId(56);
         vm.expectRevert(abi.encodeWithSelector(TestnetGuard.NotATestnet.selector, 56));
         chargeScript.fund(deployerKey, makeAddr("payer"), 1 ether);
+    }
+
+    function test_testUsdPermitUsesUsdt0Domain() public {
+        vm.chainId(80_002);
+        (LoplyMandates mandates, TestUSD token) = _deploy();
+        bytes32 expected = keccak256(
+            abi.encode(
+                keccak256("EIP712Domain(string name,string version,address verifyingContract,bytes32 salt)"),
+                keccak256("Loply Test USD (worthless)"),
+                keccak256("1"),
+                address(token),
+                bytes32(uint256(80_002))
+            )
+        );
+        assertEq(token.DOMAIN_SEPARATOR(), expected);
+
+        address owner = vm.addr(payerKey);
+        bytes32 structHash =
+            keccak256(abi.encode(token.PERMIT_TYPEHASH(), owner, address(mandates), 7, uint256(0), uint256(0)));
+        (uint8 v, bytes32 r, bytes32 s) =
+            vm.sign(payerKey, keccak256(abi.encodePacked("\x19\x01", expected, structHash)));
+        token.permit(owner, address(mandates), 7, 0, v, r, s);
+        assertEq(token.allowance(owner, address(mandates)), 7);
+        assertEq(token.nonces(owner), 1);
+        vm.expectRevert(TestUSD.InvalidPermit.selector);
+        token.permit(owner, address(mandates), 7, 0, v, r, s); // nonce moved on
     }
 }

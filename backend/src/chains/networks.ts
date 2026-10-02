@@ -126,15 +126,18 @@ const catalog: Record<NetworkId, Omit<EvmNetwork, 'rpcUrls'> & { defaultRpcUrls:
     confirmQuorum: 1,
     tariff: standardTariff,
     defaultRpcUrls: ['https://bsc-testnet-rpc.publicnode.com', 'https://data-seed-prebsc-1-s1.bnbchain.org:8545'],
-    // Our deployment of 2026-09-28, contracts/deployments/bsc-testnet.json.
-    mandates: '0x671c297D970e37d12214bF7723b7892c544732d0',
-    startBlock: 133674293n,
+    // Version 2 (createMandateWithSig, ADR 0005) of 2026-10-02, contracts/deployments/bsc-testnet.json.
+    // Version 1 (0x671c…32d0, block 133674293) is in contracts/deployments/v1/; its mandates are
+    // never charged by this config (mandate.contract_address).
+    mandates: '0x85e3Ca8aF733BD1AFCC5EE7bC89dfb177409b993',
+    startBlock: 134440400n,
     treasuries: ['0x40e2Ccc53eCc3C2f61E628A01031143774B0af20'],
     // Test payout key of 2026-10-01 (~/.loply/testnet.env, PAYOUT_ADDRESS).
     payouts: ['0x3039D4Cb7De36d92D7290A1C2B201EDF11374816'],
     tokens: {
-      // Worthless TestUSD standing in for USDT; 6 decimals like USDT on Polygon.
-      USDT: { address: '0xFdB1590f1E35D1243f1d62E63b6997bfcB471021', decimals: 6 },
+      // Worthless TestUSD standing in for USDT; 6 decimals like USDT on Polygon. It has a permit, but
+      // real USDT on BNB does not, so checkout never uses it here (ADR 0005).
+      USDT: { address: '0x0FC90b75D3bc437eD994Eb14D430D7BFB80ec577', decimals: 6 },
     },
   },
   'polygon-amoy': {

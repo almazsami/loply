@@ -416,3 +416,46 @@ describe('open network: the payer picks it (ADR 0009)', () => {
     expect(await s.processor.processNetwork(s.b.id)).toEqual({ no_order: 1 })
   })
 })
+
+describe('a redeployed contract counts mandate ids from 1 again', () => {
+  test('the contract is part of the key: binding, a payer cancel and a repeat id stay apart', async () => {
+    const s = await setup()
+    const retired = s.network.mandates!.toLowerCase()
+    const { body: oldOrder } = await s.newMandate()
+    await s.created(await s.refOf(oldOrder.mandate_id), { mandateId: '5' })
+    await s.processor.processNetwork(s.network.id)
+    const old = await prisma.mandate.findUniqueOrThrow({ where: { id: oldOrder.mandate_id } })
+    expect([old.status, old.contractAddress, old.chainMandateId?.toFixed(0)]).toEqual(['active', retired, '5'])
+
+    // The same network now reads a new contract: its mandate 5 is another payer.
+    const fresh = { ...s.network, mandates: '0x00000000000000000000000000000000000000A2' as `0x${string}` }
+    const processor = createMandateProcessor({ prisma, networks: [fresh], checkoutBaseUrl: 'https://pay.test/m/', log: () => {} })
+    // The new contract's payer 5 cancels before anyone is bound there: the old subscription 5 stays.
+    await s.cancelledOnChain('5')
+    expect(await processor.processNetwork(s.network.id)).toEqual({ no_order: 1 })
+    expect((await prisma.mandate.findUniqueOrThrow({ where: { id: oldOrder.mandate_id } })).status).toBe('active')
+
+    const { body: newOrder } = await s.newMandate()
+    await s.created(await s.refOf(newOrder.mandate_id), { mandateId: '5' })
+    expect(await processor.processNetwork(s.network.id)).toEqual({ activated: 1 })
+    const bound = await prisma.mandate.findUniqueOrThrow({ where: { id: newOrder.mandate_id } })
+    expect([bound.contractAddress, bound.chainMandateId?.toFixed(0)]).toEqual(['0x00000000000000000000000000000000000000a2', '5'])
+
+    // MandateCancelled(5) from the new contract cancels only its own mandate 5.
+    await s.cancelledOnChain('5')
+    expect(await processor.processNetwork(s.network.id)).toEqual({ cancelled: 1 })
+    expect((await prisma.mandate.findUniqueOrThrow({ where: { id: newOrder.mandate_id } })).status).toBe('cancelled')
+    expect((await prisma.mandate.findUniqueOrThrow({ where: { id: oldOrder.mandate_id } })).status).toBe('active')
+  })
+
+  test('the database keeps the contract with the binding, lowercase, for good', async () => {
+    const s = await setup()
+    const { body } = await s.newMandate()
+    await s.created(await s.refOf(body.mandate_id))
+    await s.processor.processNetwork(s.network.id)
+    const id = body.mandate_id
+    await expect(run(prisma.mandate.update({ where: { id }, data: { contractAddress: '0x00000000000000000000000000000000000000a2' } }))).rejects.toThrow()
+    const { body: other } = await s.newMandate()
+    await expect(run(prisma.mandate.update({ where: { id: other.mandate_id }, data: { contractAddress: '0x00000000000000000000000000000000000000a2' } }))).rejects.toThrow()
+  })
+})

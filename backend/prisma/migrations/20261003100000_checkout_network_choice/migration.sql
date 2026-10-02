@@ -14,6 +14,18 @@ ALTER TABLE "mandate" ADD CONSTRAINT "mandate_terms_check" CHECK (
 ALTER TABLE "mandate" ADD CONSTRAINT "mandate_bound_network_check" CHECK (
   "chain_mandate_id" IS NULL OR "network" IS NOT NULL);
 
+-- A redeployed contract counts mandate ids from 1 again: the contract is part of the on-chain key.
+-- Every mandate bound so far is on the first testnet deployment (no mainnet contract exists).
+ALTER TABLE "mandate" ADD COLUMN "contract_address" TEXT;
+UPDATE "mandate" SET "contract_address" = '0x671c297d970e37d12214bf7723b7892c544732d0'
+  WHERE "chain_mandate_id" IS NOT NULL AND "network" IN ('bsc-testnet', 'polygon-amoy');
+ALTER TABLE "mandate" ADD CONSTRAINT "mandate_contract_check" CHECK (
+  ("chain_mandate_id" IS NULL) = ("contract_address" IS NULL)
+  AND ("contract_address" IS NULL OR "contract_address" = lower("contract_address")));
+DROP INDEX "mandate_network_chain_mandate_id_key";
+CREATE UNIQUE INDEX "mandate_network_contract_address_chain_mandate_id_key"
+  ON "mandate"("network", "contract_address", "chain_mandate_id");
+
 -- Terms stay frozen. The only exception: an open-network mandate gets its network, token, price and
 -- cap once, in the same update that binds it to an on-chain mandate.
 CREATE OR REPLACE FUNCTION "mandate_binding_frozen"() RETURNS trigger AS $$
@@ -35,8 +47,9 @@ BEGIN
     RAISE EXCEPTION 'mandate % terms are frozen', OLD."id";
   END IF;
   IF OLD."chain_mandate_id" IS NOT NULL AND
-     (NEW."chain_mandate_id", NEW."payer_address", NEW."activated_at", NEW."first_charge_at")
-     IS DISTINCT FROM (OLD."chain_mandate_id", OLD."payer_address", OLD."activated_at", OLD."first_charge_at") THEN
+     (NEW."chain_mandate_id", NEW."contract_address", NEW."payer_address", NEW."activated_at", NEW."first_charge_at")
+     IS DISTINCT FROM
+     (OLD."chain_mandate_id", OLD."contract_address", OLD."payer_address", OLD."activated_at", OLD."first_charge_at") THEN
     RAISE EXCEPTION 'mandate % is bound for good', OLD."id";
   END IF;
   IF OLD."status" IN ('cancelled', 'exhausted', 'expired') AND NEW."status" IS DISTINCT FROM OLD."status" THEN

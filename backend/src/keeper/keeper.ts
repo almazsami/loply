@@ -51,6 +51,8 @@ export function createKeeper(opts: KeeperOptions) {
   const { prisma, network, adapter, writer } = opts
   const log = opts.log ?? ((line) => console.log(JSON.stringify({ service: 'keeper', network: network.id, ...line })))
   const ref = (chainMandateId: Prisma.Decimal) => `${network.id}:${network.mandates}:${chainMandateId.toFixed(0)}`
+  /** Mandates bound on another (retired) contract are never charged here: their ids mean other payers. */
+  const contract = network.mandates?.toLowerCase() ?? null
   const units = (d: Prisma.Decimal) => BigInt(d.toFixed(0))
 
   /** Why the keeper must not send now, or null. */
@@ -66,7 +68,7 @@ export function createKeeper(opts: KeeperOptions) {
   /** Opens the next charge of every active mandate that is due. */
   async function schedule(now: Date) {
     const due = await prisma.mandate.findMany({
-      where: { network: network.id, status: 'active', nextChargeAt: { lte: now } },
+      where: { network: network.id, contractAddress: contract, status: 'active', nextChargeAt: { lte: now } },
       include: { plan: { include: { prices: true } } },
       take: 100,
     })
@@ -222,6 +224,10 @@ export function createKeeper(opts: KeeperOptions) {
       await prisma.charge.update({ where: { id: charge.id }, data: { status: 'cancelled', lastReason: `mandate_${mandate.status}`, nextAttemptAt: null } })
       return 'cancelled'
     }
+    if (mandate.contractAddress !== contract) {
+      log({ level: 'alert', event: 'mandate_on_retired_contract', chargeId: charge.id, contract: mandate.contractAddress })
+      return systemDelay(charge, 'retired_contract', now).then(() => 'system')
+    }
     const state = await adapter.getMandate(ref(mandate.chainMandateId)).catch(() => undefined)
     if (state === undefined) return systemDelay(charge, 'ChainUnavailable', now).then(() => 'system')
     if (state === null) return systemDelay(charge, 'MandateNotFound', now).then(() => 'system')
@@ -345,7 +351,7 @@ export function createKeeper(opts: KeeperOptions) {
     const sentAt = a.sentAt ?? a.updatedAt
     if (now.getTime() - sentAt.getTime() > dropAfterMs && (await writer.latestNonce()) > a.nonce! && !(await writer.known(hash))) {
       const m = await prisma.mandate.findUniqueOrThrow({ where: { id: a.charge.mandateId } })
-      const state = m.chainMandateId ? await adapter.getMandate(ref(m.chainMandateId)) : null
+      const state = m.chainMandateId && m.contractAddress === contract ? await adapter.getMandate(ref(m.chainMandateId)) : null
       if (state && state.windowStart !== null && state.windowStart * 1000 >= sentAt.getTime() - 120_000 && state.chargedInWindow > 0n) {
         // Something was charged after we sent: assume it was ours and wait for its event.
         await prisma.$transaction([

@@ -181,6 +181,12 @@ export function createMandateProcessor(opts: {
   const { prisma, networks } = opts
   const log = opts.log ?? ((line) => console.log(JSON.stringify({ service: 'billing', ...line })))
   const view = (m: MandateRow) => mandateView(m, networks, opts.checkoutBaseUrl)
+  /** The contract the confirmation service reads on this network: the only one events come from. */
+  const contractOf = (networkId: string) => {
+    const address = networks.find((n) => n.id === networkId)?.mandates
+    if (!address) throw new Error(`${networkId}: no mandates contract configured`)
+    return address.toLowerCase()
+  }
 
   async function bind(tx: Tx, e: ChainEventRow): Promise<string> {
     const p = e.payload as unknown as CreatedPayload
@@ -237,6 +243,7 @@ export function createMandateProcessor(opts: {
         expectedPrice,
         expectedCap,
         chainMandateId: p.mandateId,
+        contractAddress: contractOf(e.network),
         payerAddress: p.payer,
         activatedAt: now,
         // ADR 0002, decision 5: the first charge right after activation.
@@ -253,7 +260,7 @@ export function createMandateProcessor(opts: {
 
   async function payerCancelled(tx: Tx, e: ChainEventRow): Promise<string> {
     if (e.mandateId === null) return 'no_mandate_id'
-    const found = await tx.$queryRaw<{ id: string }[]>`SELECT id FROM mandate WHERE network = ${e.network} AND chain_mandate_id = ${e.mandateId} FOR UPDATE`
+    const found = await tx.$queryRaw<{ id: string }[]>`SELECT id FROM mandate WHERE network = ${e.network} AND contract_address = ${contractOf(e.network)} AND chain_mandate_id = ${e.mandateId} FOR UPDATE`
     if (found.length === 0) return 'no_order'
     const m = await tx.mandate.findUniqueOrThrow({ where: { id: found[0]!.id }, include: { plan: true } })
     if (!['active', 'overdue'].includes(m.status)) return `not_active:${m.status}`

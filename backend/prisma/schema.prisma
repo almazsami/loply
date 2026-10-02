@@ -340,6 +340,9 @@ model Mandate {
   retryDays          Int       @default(3) @map("retry_days")
   /// Set on activation.
   chainMandateId     Decimal?  @map("chain_mandate_id") @db.Decimal(78, 0)
+  /// The mandates contract it was bound on, lowercase. A redeploy starts ids from 1 again, so the id
+  /// alone names nothing; the keeper charges only mandates of the contract it is configured for.
+  contractAddress    String?   @map("contract_address")
   payerAddress       String?   @map("payer_address")
   activatedAt        DateTime? @map("activated_at")
   /// Calendar anchor (ADR 0007): due time of cycle n = anchor + (n − anchorCycle) periods. Starts at
@@ -357,7 +360,7 @@ model Mandate {
   merchant           Merchant  @relation(fields: [merchantId], references: [id], onDelete: Restrict, onUpdate: Restrict)
   plan               Plan      @relation(fields: [planId], references: [id], onDelete: Restrict, onUpdate: Restrict)
 
-  @@unique([network, chainMandateId])
+  @@unique([network, contractAddress, chainMandateId])
   @@index([merchantId, createdAt])
   @@index([status, nextChargeAt])
   @@map("mandate")

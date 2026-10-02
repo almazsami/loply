@@ -6,7 +6,8 @@ import { ONE } from '../chains/evm/anvil-fixture'
 import { createPrisma } from '../db'
 import { deployWorld, DAY } from './anvil-world'
 import { TRANSFER_GAS_RESERVE } from './chain-writer'
-import { customerRetryMs, retryWindowMs, takeKeeperLock } from './keeper'
+import { createEvmAdapter } from '../chains/evm/evm-adapter'
+import { createKeeper, customerRetryMs, retryWindowMs, takeKeeperLock } from './keeper'
 
 // The keeper against the real contract on anvil, with the real confirmation service, ledger and
 // database: AGENTS.md §1 end to end, compressed in time.
@@ -24,6 +25,28 @@ const chainNow = () => d.chainNow()
 const warp = (s: number) => d.warp(s)
 
 describe('the keeper on a real contract', () => {
+  // First in the file: the keeper takes the earliest due charge of the shared network.
+  test('after a redeploy the keeper never charges a mandate of the retired contract', async () => {
+    const w = await world()
+    const md = await w.subscribe()
+    // The same network configured with a new contract: mandate ids there name other payers.
+    const moved = { ...w.network, mandates: '0x00000000000000000000000000000000000000A2' as const }
+    const keeper = createKeeper({ prisma, network: moved, adapter: createEvmAdapter(moved), writer: w.writer, ledger: w.ledger, checkoutBaseUrl: 'https://pay.test/m/', log: () => {} })
+    const n = await w.nonce()
+    expect(await keeper.schedule(await chainNow())).toBe(0)
+    expect(await w.charges(md.id)).toHaveLength(0)
+    // A charge opened while the old contract was configured is held, not sent.
+    await w.keeper.schedule(await chainNow())
+    try {
+      expect(await keeper.attemptNext(await chainNow())).toBe('system')
+      expect((await w.charges(md.id))[0]).toMatchObject({ status: 'scheduled', lastReason: 'retired_contract' })
+      expect(await w.nonce()).toBe(n)
+    } finally {
+      await w.call('DELETE', `/v1/mandates/${md.id}`)
+      await prisma.charge.updateMany({ where: { mandateId: md.id }, data: { status: 'cancelled', nextAttemptAt: null } })
+    }
+  })
+
   test('three periods: charged on schedule, after AML, one webhook each, never early', async () => {
     const w = await world()
     const md = await w.subscribe()

@@ -170,7 +170,7 @@ export function createSettlement(opts: {
     const chain = opts.chains?.get(networkId)
     const network = networks.find((n) => n.id === networkId)
     if (!chain || !network?.mandates) return 0
-    const active = await prisma.mandate.findMany({ where: { network: networkId, status: 'active', chargesDone: { gt: 0 } }, include: { plan: { include: { prices: true } } }, take: 200 })
+    const active = await prisma.mandate.findMany({ where: { network: networkId, contractAddress: network.mandates.toLowerCase(), status: 'active', chargesDone: { gt: 0 } }, include: { plan: { include: { prices: true } } }, take: 200 })
     let sent = 0
     for (const m of active) {
       if (await prisma.webhookEvent.findUnique({ where: { dedupKey: `mandate.expiring:${m.id}` } })) continue

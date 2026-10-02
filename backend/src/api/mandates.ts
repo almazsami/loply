@@ -111,6 +111,8 @@ export function createMandateRoutes(opts: {
     const chain = opts.chains.get(m.network)
     const network = networks.find((n) => n.id === m.network)
     if (!chain || !network?.mandates || m.chainMandateId === null || !m.payerAddress) return null
+    // Bound on a retired contract: the configured adapter cannot read it (and must not guess).
+    if (m.contractAddress !== network.mandates.toLowerCase()) return null
     const offer = m.plan.prices.find((p) => p.network === m.network && p.token === m.token)!
     const amount = BigInt(offer.amount.toFixed(0))
     try {
