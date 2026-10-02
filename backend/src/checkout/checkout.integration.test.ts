@@ -8,6 +8,7 @@ import type { EvmNetwork } from '../chains/networks'
 import { createPrisma } from '../db'
 import { deployWorld } from '../keeper/anvil-world'
 import { createCheckoutChain } from './chain'
+import { euEeaCountries } from './routes'
 import { createSponsor } from './sponsor'
 import { createSponsorWriter } from './sponsor-writer'
 
@@ -24,10 +25,11 @@ afterAll(async () => {
   await prisma.$disconnect()
 })
 
-async function setup(opts: { gas?: EvmNetwork['checkoutGas']; limits?: { perIpPerMinute?: number; perLinkPerMinute?: number }; maxGrantWei?: bigint } = {}) {
+async function setup(opts: { gas?: EvmNetwork['checkoutGas']; limits?: { perIpPerMinute?: number; perLinkPerMinute?: number }; maxGrantWei?: bigint; geo?: boolean } = {}) {
   const w = await d.world()
   const network = { ...w.network, checkoutGas: opts.gas ?? w.network.checkoutGas, sponsorLimits: { ...w.network.sponsorLimits, maxGrantWei: opts.maxGrantWei ?? 10n ** 17n } }
-  const app = createApp({ prisma, checkout: { prisma, networks: [network], chains: new Map([[network.id, createCheckoutChain(network)]]), limits: opts.limits } })
+  const geo = opts.geo ? { header: 'cf-ipcountry', blocked: euEeaCountries } : undefined
+  const app = createApp({ prisma, checkout: { prisma, networks: [network], chains: new Map([[network.id, createCheckoutChain(network)]]), limits: opts.limits, geo } })
   const link = async (extra: Record<string, unknown> = {}) => {
     const md = await w.call('POST', '/v1/mandates', { plan_id: w.plan.plan_id, customer_ref: 'tg_page', ...extra })
     return { id: md.mandate_id as string, token: (md.sign_url as string).replace('https://pay.test/m/', '') }
@@ -311,5 +313,26 @@ describe('cancel by link (checkout §6, ADR 0005 decision 2)', () => {
     await post(s, `/checkout/${sub.token}/cancel`, { address_suffix: sub.account.address.slice(-6) === '000000' ? '111111' : '000000' })
     await expect(Promise.resolve(prisma.cancelAttempt.deleteMany({ where: { mandateId: sub.id } }))).rejects.toThrow()
     expect(id).toBeTruthy()
+  })
+})
+
+describe('region cut-off (CLAUDE.md §7)', () => {
+  test('from the EU/EEA the page says so and signing up is refused; elsewhere and without the header it works', async () => {
+    const s = await setup({ geo: true })
+    const { token } = await s.link()
+    const { account } = await s.wallet(10n * ONE)
+    const body = { network: 'bsc', token: 'USDT', payer: account.address }
+    const from = (country?: string): Record<string, string> => (country ? { 'cf-ipcountry': country } : {})
+    const page = async (country?: string) => (await s.app.request(`/checkout/${token}`, { headers: from(country) })).json()
+    const check = (country?: string) => s.app.request(`/checkout/${token}/check`, { method: 'POST', body: JSON.stringify(body), headers: { 'content-type': 'application/json', ...from(country) } })
+    expect((await page('DE')).region_blocked).toBe(true)
+    expect((await check('DE')).status).toBe(451)
+    expect((await check('no')).status).toBe(451)
+    for (const action of ['sponsor', 'gas']) {
+      expect((await s.app.request(`/checkout/${token}/${action}`, { method: 'POST', body: '{}', headers: { 'content-type': 'application/json', 'cf-ipcountry': 'FR' } })).status).toBe(451)
+    }
+    expect((await page('TR')).region_blocked).toBe(false)
+    expect((await check('TR')).status).toBe(200)
+    expect((await check()).status).toBe(200)
   })
 })

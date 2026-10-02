@@ -1,11 +1,16 @@
 // Adapted from di-sukharev/vibe.
 import { createApp, isLoopbackHost } from './app'
+import { existsSync } from 'node:fs'
+import { resolve } from 'node:path'
+
 import { createCheckoutChain } from './checkout/chain'
+import { euEeaCountries } from './checkout/routes'
 import { createBackendRuntime } from './runtime'
 import { shutdownBackend } from './shutdown'
 
 const runtime = createBackendRuntime()
 const networks = [...runtime.chains.values()].map((c) => c.network)
+const checkoutDist = runtime.env.LOPLY_CHECKOUT_DIST ?? resolve(import.meta.dir, '../../checkout/dist')
 const app = createApp({
   prisma: runtime.prisma,
   chains: runtime.chains,
@@ -16,7 +21,9 @@ const app = createApp({
     networks,
     chains: new Map(networks.filter((n) => n.mandates).map((n) => [n.id, createCheckoutChain(n)])),
     checkoutBaseUrl: runtime.env.LOPLY_CHECKOUT_URL,
+    geo: runtime.env.LOPLY_GEO_HEADER ? { header: runtime.env.LOPLY_GEO_HEADER, blocked: euEeaCountries } : undefined,
   },
+  checkoutPage: existsSync(resolve(checkoutDist, 'index.html')) ? { dir: checkoutDist } : undefined,
   merchantApi: runtime.secrets ? { prisma: runtime.prisma, secrets: runtime.secrets, networks: [...runtime.chains.values()].map((c) => c.network), chains: runtime.chains, checkoutBaseUrl: runtime.env.LOPLY_CHECKOUT_URL, testnet: runtime.chains.size > 0 && [...runtime.chains.values()].every((c) => c.network.testnet) } : undefined,
 })
 

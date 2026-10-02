@@ -28,7 +28,18 @@ export type CheckoutOptions = {
   limits?: { perIpPerMinute?: number; perLinkPerMinute?: number }
   /** sign_url base, as the merchant API builds it: webhooks sent from here carry the same link. */
   checkoutBaseUrl?: string
+  /**
+   * Region cut-off (CLAUDE.md §7: no customers from the EU/EEA). The country comes from a header a
+   * trusted proxy sets (e.g. Cloudflare `cf-ipcountry`); without one configured nothing is cut.
+   * Which signal is enough is a question for the lawyer (checkout §4), not decided here.
+   */
+  geo?: { header: string; blocked: ReadonlySet<string> }
 }
+
+/** EU-27 and the other EEA states (IS, LI, NO), ISO 3166-1 alpha-2. Lawyer to confirm (checkout §4). */
+export const euEeaCountries: ReadonlySet<string> = new Set(
+  'AT BE BG HR CY CZ DK EE FI FR DE GR IE IT LV LT LU MT NL PL PT RO SK SI ES SE IS LI NO'.split(' '),
+)
 
 /** Gas the payer must hold over the estimate: prices move between the check and the signature. */
 const gasMarginBps = 15_000n
@@ -49,12 +60,23 @@ export function createCheckoutRoutes(opts: CheckoutOptions) {
   routes.use('/:token/*', fixedWindowLimit('link', opts.limits?.perLinkPerMinute ?? 60, (c) => c.req.param('token') ?? '', now))
   routes.use('/:token', fixedWindowLimit('link', opts.limits?.perLinkPerMinute ?? 60, (c) => c.req.param('token') ?? '', now))
 
+  const regionBlocked = (c: Context) => {
+    if (!opts.geo) return false
+    const country = (c.req.header(opts.geo.header) ?? '').trim().toUpperCase()
+    return opts.geo.blocked.has(country)
+  }
+  const refuseRegion = (c: Context) => c.json({ error: { code: 'region_blocked', message: 'Subscriptions are not available in your region' } }, 451)
+
   routes.get('/:token', async (c) => {
     const m = await findByToken(prisma, c.req.param('token'))
     if (!m) return notFound(c)
     c.header('Cache-Control', 'no-store')
-    return c.json(await pageView(prisma, m, networks, now()))
+    return c.json({ ...(await pageView(prisma, m, networks, now())), region_blocked: regionBlocked(c) })
   })
+  // Signing up is refused in a blocked region; looking and cancelling never are.
+  for (const action of ['check', 'sponsor', 'gas']) {
+    routes.post(`/:token/${action}`, async (c, next) => (regionBlocked(c) ? refuseRegion(c) : next()))
+  }
 
   routes.post('/:token/check', async (c) => {
     const m = await findByToken(prisma, c.req.param('token'))

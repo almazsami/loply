@@ -61,6 +61,7 @@ export function offerView(m: MandateRow, price: PriceRow, network: EvmNetwork, n
     cap: units(price.cap),
     /** Who pays the gas of signing (ADR 0005). */
     gas: network.checkoutGas,
+    wallet: network.wallet,
     available: !halted,
     contract: network.mandates as Address,
     sign: {
@@ -123,6 +124,11 @@ export async function pageView(prisma: DbClient, m: MandateRow, networks: EvmNet
           network: networks.find((n) => n.id === m.network)?.chain ?? m.network,
           token: m.token,
           payer: addressHint(m.payerAddress),
+          // Public on chain anyway; the page needs them to offer revoking the mandate there too (§6).
+          chain_id: networks.find((n) => n.id === m.network)?.chainId ?? null,
+          contract: m.contractAddress ? getAddress(m.contractAddress) : null,
+          chain_mandate_id: m.chainMandateId?.toFixed(0) ?? null,
+          wallet: networks.find((n) => n.id === m.network)?.wallet ?? null,
           activated_at: m.activatedAt?.toISOString() ?? null,
           next_charge_at: ['active', 'overdue'].includes(m.status) ? (m.nextChargeAt?.toISOString() ?? null) : null,
           charges_done: m.chargesDone,

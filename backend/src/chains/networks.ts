@@ -87,6 +87,12 @@ export type EvmNetwork = {
   minPriorityFeeWei?: bigint | null
   checkoutGas: CheckoutGas
   sponsorLimits: SponsorLimits
+  /**
+   * What a payer's wallet needs to add or switch to the network (EIP-3085) and to link a
+   * transaction. Public endpoints only: `rpcUrls` above may carry our API keys and must never
+   * reach a browser.
+   */
+  wallet: { chainName: string; nativeSymbol: string; publicRpcUrl: string; explorer: string }
 }
 
 // 0.0002 of the native coin: approve + createMandate (~47k + ~121k gas, gas-report.md) at up to
@@ -104,6 +110,7 @@ const catalog: Record<NetworkId, Omit<EvmNetwork, 'rpcUrls'> & { defaultRpcUrls:
     tariff: standardTariff,
     checkoutGas: 'payer',
     sponsorLimits: standardSponsorLimits,
+    wallet: { chainName: 'BNB Smart Chain', nativeSymbol: 'BNB', publicRpcUrl: 'https://bsc-rpc.publicnode.com', explorer: 'https://bscscan.com' },
     // Only one free provider serves eth_getLogs without a key (2026-09-29: bnbchain dataseeds answer
     // "limit exceeded" even for 10 blocks; drpc free, zan, blastapi, meowrpc refuse or rate-limit).
     // Mainnet therefore needs RPC_URLS_BSC with a second provider and refuses to start without it.
@@ -128,6 +135,7 @@ const catalog: Record<NetworkId, Omit<EvmNetwork, 'rpcUrls'> & { defaultRpcUrls:
     tariff: standardTariff,
     checkoutGas: 'sponsored',
     sponsorLimits: standardSponsorLimits,
+    wallet: { chainName: 'Polygon', nativeSymbol: 'POL', publicRpcUrl: 'https://polygon-bor-rpc.publicnode.com', explorer: 'https://polygonscan.com' },
     // Two independent providers at least: finality is decided only when they agree (evm-reader.ts).
     // Checked 2026-09-29: both answer chain 137 and agree on `finalized`. Not used: polygon-rpc.com
     // ("API key disabled"); 1rpc.io/matic (its `finalized` was ~1840 blocks, about an hour, behind -
@@ -155,6 +163,7 @@ const catalog: Record<NetworkId, Omit<EvmNetwork, 'rpcUrls'> & { defaultRpcUrls:
     tariff: standardTariff,
     checkoutGas: 'payer',
     sponsorLimits: standardSponsorLimits,
+    wallet: { chainName: 'BNB Smart Chain Testnet', nativeSymbol: 'tBNB', publicRpcUrl: 'https://bsc-testnet-rpc.publicnode.com', explorer: 'https://testnet.bscscan.com' },
     defaultRpcUrls: ['https://bsc-testnet-rpc.publicnode.com', 'https://data-seed-prebsc-1-s1.bnbchain.org:8545'],
     // Version 2 (createMandateWithSig, ADR 0005) of 2026-10-02, contracts/deployments/bsc-testnet.json.
     // Version 1 (0x671c…32d0, block 133674293) is in contracts/deployments/v1/; its mandates are
@@ -180,6 +189,7 @@ const catalog: Record<NetworkId, Omit<EvmNetwork, 'rpcUrls'> & { defaultRpcUrls:
     tariff: standardTariff,
     checkoutGas: 'sponsored',
     sponsorLimits: standardSponsorLimits,
+    wallet: { chainName: 'Polygon Amoy', nativeSymbol: 'POL', publicRpcUrl: 'https://polygon-amoy-bor-rpc.publicnode.com', explorer: 'https://amoy.polygonscan.com' },
     minPriorityFeeWei: 25_000_000_000n,
     // rpc-amoy.polygon.technology failed its TLS handshake on 2026-09-28; kept as a fallback.
     defaultRpcUrls: [

@@ -6,6 +6,7 @@ import type { ChainAdapter } from './chains/adapter'
 import type { EvmNetwork } from './chains/networks'
 import type { DbClient } from './db'
 import { createMerchantApi, type MerchantApiOptions } from './api/routes'
+import { createCheckoutPage } from './checkout/static'
 import { createCheckoutRoutes, type CheckoutOptions } from './checkout/routes'
 import { createInternalMandateRoutes } from './http/mandates'
 import { createReadinessProbe } from './http/readiness'
@@ -19,16 +20,20 @@ type CreateAppOptions = {
   merchantApi?: MerchantApiOptions
   /** The payer's checkout API at /checkout (stage 5a); public, no API key. */
   checkout?: CheckoutOptions
+  /** The built checkout page (checkout/dist), served at /m/{token}. */
+  checkoutPage?: { dir: string }
 }
 
 export function isLoopbackHost(host: string) {
   return host === '127.0.0.1' || host === 'localhost' || host === '::1'
 }
 
-export function createApp({ prisma, chains = new Map(), exposeInternal = false, merchantApi, checkout }: CreateAppOptions) {
+export function createApp({ prisma, chains = new Map(), exposeInternal = false, merchantApi, checkout, checkoutPage }: CreateAppOptions) {
   const app = new Hono()
 
-  app.use(secureHeaders())
+  // The checkout page sets its own frame and script rules (checkout/static.ts): Telegram shows it in
+  // a frame on web.telegram.org, which SAMEORIGIN would forbid.
+  app.use('*', async (c, next) => (new URL(c.req.url).pathname.startsWith('/m/') ? next() : secureHeaders()(c, next)))
 
   app.get('/health', (c) => c.json({ status: 'ok' }))
 
@@ -45,6 +50,7 @@ export function createApp({ prisma, chains = new Map(), exposeInternal = false, 
 
   if (merchantApi) app.route('/v1', createMerchantApi(merchantApi))
   if (checkout) app.route('/checkout', createCheckoutRoutes(checkout))
+  if (checkoutPage) app.route('/m', createCheckoutPage(checkoutPage))
 
   if (exposeInternal) {
     // Security review stage 3, #9: a proxy next to the backend, or a page that rebinds its domain

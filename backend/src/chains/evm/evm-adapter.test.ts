@@ -22,6 +22,7 @@ const network: EvmNetwork = validateNetwork({
   tariff: { commissionPpm: 5_000, transactionFeeCents: 10, capMultiplierBps: 20_000 },
   checkoutGas: 'sponsored',
   sponsorLimits: { perMerchantPerDay: 200, perDay: 2_000, maxGrantWei: 1n },
+  wallet: { chainName: 'Polygon Amoy', nativeSymbol: 'POL', publicRpcUrl: 'https://polygon-amoy-bor-rpc.publicnode.com', explorer: 'https://amoy.polygonscan.com' },
 })
 
 /** A node that answers previewCharge with whatever the test says. */
