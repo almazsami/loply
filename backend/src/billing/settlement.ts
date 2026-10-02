@@ -40,21 +40,13 @@ function chargesLeft(input: { allowance: bigint; amount: bigint; expiry: number;
 }
 
 /**
- * The calendar after charge `cycle` was paid (ADR 0007). Paid on the first try: the next due date
- * stays on the calendar of the anchor. Paid after a refusal (a retry, automatic or by hand): the
- * period restarts at the payment, the anchor moves there. Missed periods are never charged later.
+ * The calendar after charge `cycle` was paid (ADR 0008): always the calendar of the anchor, however
+ * late the payment. A late payment pays the period that was due; the delay is not a gift to the
+ * customer at the merchant's expense. Missed periods are never charged (the mandate is cancelled
+ * when the retry window closes).
  */
-export function scheduleAfter(
-  m: { billingAnchorAt: Date; billingAnchorCycle: number },
-  cycle: number,
-  paidAfterRefusal: boolean,
-  paidAt: Date,
-  period: Period,
-  nominal: number,
-) {
-  const anchorAt = paidAfterRefusal ? paidAt : m.billingAnchorAt
-  const anchorCycle = paidAfterRefusal ? cycle : m.billingAnchorCycle
-  return { billingAnchorAt: anchorAt, billingAnchorCycle: anchorCycle, nextChargeAt: chargeDueAt(anchorAt, cycle + 1 - anchorCycle, period, nominal) }
+export function scheduleAfter(m: { billingAnchorAt: Date; billingAnchorCycle: number }, cycle: number, period: Period, nominal: number) {
+  return { nextChargeAt: chargeDueAt(m.billingAnchorAt, cycle + 1 - m.billingAnchorCycle, period, nominal) }
 }
 
 export function createSettlement(opts: {
@@ -138,8 +130,6 @@ export function createSettlement(opts: {
       const next = scheduleAfter(
         { billingAnchorAt: before.billingAnchorAt ?? before.firstChargeAt!, billingAnchorCycle: before.billingAnchorCycle },
         c.cycle,
-        c.failures > 0,
-        new Date(),
         before.plan.period as Period,
         before.plan.periodSeconds,
       )

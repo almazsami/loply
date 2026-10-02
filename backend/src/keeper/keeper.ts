@@ -113,10 +113,10 @@ export function createKeeper(opts: KeeperOptions) {
     await prisma.$transaction(async (tx) => {
       const first = charge.firstFailedAt ?? now
       const failures = charge.failures + 1
-      // ADR 0007: retries for 5 days or one period, whichever is shorter.
+      // ADR 0008: retries every 6 h for the mandate's retry_days, then the subscription is cancelled.
       const mandate = await tx.mandate.findUniqueOrThrow({ where: { id: charge.mandateId }, include: { plan: true } })
-      const window = Math.min(retryWindowMs, mandate.plan.periodSeconds * 1000)
-      const overdue = now.getTime() >= first.getTime() + window
+      const window = mandate.retryDays * 86_400_000
+      const overdue = now.getTime() + customerRetryMs > first.getTime() + window
       await tx.charge.update({
         where: { id: charge.id },
         data: {
@@ -130,8 +130,19 @@ export function createKeeper(opts: KeeperOptions) {
       // One charge.failed per charge (the first refusal), then charge.overdue when retries end.
       if (failures === 1) await emit(tx, charge, 'charge.failed', `charge.failed:${charge.id}`)
       if (overdue) {
-        await tx.mandate.update({ where: { id: charge.mandateId }, data: { status: 'overdue', nextChargeAt: null } })
         await emit(tx, charge, 'charge.overdue', `charge.overdue:${charge.id}:${failures}`)
+        const { count } = await tx.mandate.updateMany({
+          where: { id: charge.mandateId, status: { in: ['active', 'overdue'] } },
+          data: { status: 'cancelled', cancelledBy: 'unpaid', cancelledAt: now, nextChargeAt: null },
+        })
+        if (count === 1) {
+          await recordEvent(tx, {
+            merchantId: mandate.merchantId,
+            type: 'mandate.cancelled',
+            dedupKey: `mandate.cancelled:${mandate.id}`,
+            data: { mandate_id: mandate.id, plan_id: mandate.planId, customer_ref: mandate.customerRef, status: 'cancelled', cancelled_by: 'unpaid', charges_done: mandate.chargesDone, max_charges: mandate.plan.maxCharges, metadata: mandate.metadata },
+          })
+        }
       }
     })
     log({ level: 'info', event: 'customer_failure', chargeId: charge.id, reason })
@@ -214,9 +225,10 @@ export function createKeeper(opts: KeeperOptions) {
     if (state === null) return systemDelay(charge, 'MandateNotFound', now).then(() => 'system')
     const split = fitToCap(charge, state.capPerPeriod)
     if (!split) {
-      // ADR 0002 decision 2: the customer lowered the cap below the price: no charge, overdue now.
-      await customerFailure({ ...charge, firstFailedAt: new Date(now.getTime() - retryWindowMs) }, 'cap_below_price', now)
-      return 'overdue'
+      // ADR 0002 decision 2: the customer lowered the cap below the price: no charge. A refusal like
+      // any other (ADR 0008): the customer may raise it back within the retry window.
+      await customerFailure(charge, 'cap_below_price', now)
+      return 'cap_below_price'
     }
     const [preview] = await adapter.previewCharges([{ mandate: ref(mandate.chainMandateId), amount: split.amount, chargeRef: '0x' }])
     const reason = preview!.ok ? null : preview!.reason

@@ -46,19 +46,22 @@ describe('periods (ADR 0002)', () => {
   })
 })
 
-describe('the calendar after a payment (ADR 0007)', async () => {
+describe('the calendar after a payment (ADR 0008)', async () => {
   const { scheduleAfter } = await import('./settlement')
   const anchor = { billingAnchorAt: new Date('2027-01-31T00:00:00Z'), billingAnchorCycle: 0 }
-  test('paid on the first try: the calendar of the anchor (31 Jan → 28 Feb → 31 Mar)', () => {
-    expect(scheduleAfter(anchor, 0, false, new Date('2027-01-31T00:05:00Z'), 'monthly', 30 * day).nextChargeAt.toISOString()).toBe('2027-02-28T00:00:00.000Z')
-    const r = scheduleAfter(anchor, 1, false, new Date('2027-02-28T00:01:00Z'), 'monthly', 30 * day)
-    expect(r).toEqual({ ...anchor, nextChargeAt: new Date('2027-03-31T00:00:00.000Z') })
+  test('on time or late, the next due date stays on the calendar (31 Jan → 28 Feb → 31 Mar)', () => {
+    expect(scheduleAfter(anchor, 0, 'monthly', 30 * day).nextChargeAt.toISOString()).toBe('2027-02-28T00:00:00.000Z')
+    expect(scheduleAfter(anchor, 1, 'monthly', 30 * day).nextChargeAt.toISOString()).toBe('2027-03-31T00:00:00.000Z')
   })
-  test('paid after a refusal: the period restarts at the payment, and so does the calendar', () => {
-    const late = scheduleAfter(anchor, 1, true, new Date('2027-03-10T12:00:00Z'), 'monthly', 30 * day)
-    expect(late).toEqual({ billingAnchorAt: new Date('2027-03-10T12:00:00Z'), billingAnchorCycle: 1, nextChargeAt: new Date('2027-04-10T12:00:00.000Z') })
-    // The next on-time payment follows the new anchor.
-    expect(scheduleAfter(late, 2, false, new Date('2027-04-10T12:01:00Z'), 'monthly', 30 * day).nextChargeAt.toISOString()).toBe('2027-05-10T12:00:00.000Z')
-    expect(scheduleAfter({ billingAnchorAt: new Date('2027-01-01T00:00:00Z'), billingAnchorCycle: 0 }, 0, true, new Date('2027-01-01T18:00:00Z'), 'daily', day).nextChargeAt.toISOString()).toBe('2027-01-02T18:00:00.000Z')
+})
+
+describe('retry window limit (ADR 0008)', async () => {
+  const { maxRetryDays } = await import('./periods')
+  test('no longer than the period tolerance, whole days, at most 30', () => {
+    expect(maxRetryDays(30 * day, 25 * day)).toBe(5)
+    expect(maxRetryDays(7 * day, 2 * day)).toBe(5)
+    expect(maxRetryDays(day, day)).toBe(0)
+    expect(maxRetryDays(365 * day, 300 * day)).toBe(30)
+    expect(maxRetryDays(30 * day, 30 * day)).toBe(0)
   })
 })

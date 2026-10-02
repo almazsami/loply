@@ -62,3 +62,15 @@ export function chargeDueAt(firstChargeAt: Date, cycle: number, period: Period, 
   if (months) return addMonthsUtc(firstChargeAt, cycle * months)
   return new Date(firstChargeAt.getTime() + cycle * nominalPeriod * 1000)
 }
+
+/**
+ * The longest retry window (whole days) the contract allows without pushing the next charge back
+ * (ADR 0008): a charge paid N days late opens its on-chain period N days late, and the next one
+ * on the calendar must still fit. 0 for daily plans: the contract's minimum is a day.
+ */
+export function maxRetryDays(nominalPeriod: number, onchainPeriod: number): number {
+  return Math.min(30, Math.max(0, Math.floor((nominalPeriod - onchainPeriod) / 86_400)))
+}
+
+export const defaultRetryDays = 3
+

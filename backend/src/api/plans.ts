@@ -2,7 +2,7 @@ import { Hono } from 'hono'
 import { z } from 'zod'
 
 import { centsToUnits, formatCents, formatUnits, parseUsd, priceInCents, PricingError } from '../billing/pricing'
-import { nominalSeconds, periods } from '../billing/periods'
+import { defaultRetryDays, maxRetryDays, nominalSeconds, onchainPeriodSeconds, periods } from '../billing/periods'
 import type { EvmNetwork, TokenSymbol } from '../chains/networks'
 import type { DbClient } from '../db'
 import { Prisma } from '../generated/prisma/client'
@@ -31,6 +31,7 @@ const createSchema = z
     period: z.enum(periods),
     period_custom_seconds: z.number().int().nullable().default(null),
     max_charges: z.number().int().min(1).max(65_535).nullable().default(null),
+    retry_days: z.number().int().min(0).max(30).optional(),
     networks: z.array(z.enum(apiNetworks)).min(1).optional(),
     tokens: z.array(z.enum(tokenSymbols)).min(1).optional(),
     fee_bearer: z.enum(['customer', 'merchant']).default('customer'),
@@ -71,6 +72,7 @@ export function planView(plan: PlanRow, networks: EvmNetwork[]) {
     period: plan.period,
     period_custom_seconds: plan.period === 'custom' ? plan.periodSeconds : null,
     max_charges: plan.maxCharges,
+    retry_days: plan.retryDays,
     networks: [...new Set(prices.map((p) => chainOf(networks, p.network)))],
     tokens: [...new Set(prices.map((p) => p.token))],
     fee_bearer: plan.feeBearer,
@@ -114,6 +116,14 @@ export function createPlanRoutes(opts: { prisma: DbClient; networks: EvmNetwork[
       throw badRequest((e as Error).message)
     }
 
+    return (async () => {
+    // ADR 0008: retries fit inside the merchant's period tolerance, or the next charge would slip.
+    const merchant = await prisma.merchant.findUniqueOrThrow({ where: { id: c.get('merchantId') } })
+    const maxRetry = maxRetryDays(periodSeconds, onchainPeriodSeconds(periodSeconds, merchant.periodToleranceSeconds))
+    if (body.retry_days !== undefined && body.retry_days > maxRetry) {
+      throw unprocessable('retry_days_too_long', `retry_days can be at most ${maxRetry} for this period`, { max_retry_days: maxRetry })
+    }
+    const retryDays = body.retry_days ?? Math.min(defaultRetryDays, maxRetry)
     const wanted = body.networks ?? networks.map((n) => n.chain)
     const unavailable = wanted.filter((w) => !networks.some((n) => n.chain === w))
     if (unavailable.length > 0) throw unprocessable('network_not_available', 'Network is not available', { networks: unavailable })
@@ -156,6 +166,7 @@ export function createPlanRoutes(opts: { prisma: DbClient; networks: EvmNetwork[
           period: body.period,
           periodSeconds,
           maxCharges: body.max_charges,
+          retryDays,
           feeBearer: body.fee_bearer,
           metadata: body.metadata,
           prices: { createMany: { data: rows } },
@@ -164,6 +175,7 @@ export function createPlanRoutes(opts: { prisma: DbClient; networks: EvmNetwork[
       })
       return { status: 201, body: planView(plan, networks) }
     })
+    })()
   })
 
   plans.get('/', async (c) => {

@@ -118,6 +118,7 @@ model LedgerTransaction {
   chargeIntent    ChargeIntent?  @relation(fields: [chargeIntentId], references: [id], onDelete: Restrict, onUpdate: Restrict)
   treasurySweep   TreasurySweep? @relation(fields: [treasurySweepId], references: [id], onDelete: Restrict, onUpdate: Restrict)
   entries         LedgerEntry[]
+  payout          Payout?
 
   @@map("ledger_transaction")
 }
@@ -151,6 +152,7 @@ model Merchant {
   accounts               LedgerAccount[]
   intents                ChargeIntent[]
   keys                   MerchantKey[]
+  payouts                Payout[]
   plans                  Plan[]
   mandates               Mandate[]
 
@@ -273,6 +275,8 @@ model Plan {
   /// Nominal seconds (30 days for monthly); the schedule itself follows the calendar.
   periodSeconds Int         @map("period_seconds")
   maxCharges    Int?        @map("max_charges")
+  /// ADR 0008: days of retries (every 6 h) after a refused charge, then the mandate is cancelled.
+  retryDays     Int         @default(3) @map("retry_days")
   feeBearer     String      @map("fee_bearer") // customer | merchant
   metadata      Json
   createdAt     DateTime    @default(now()) @map("created_at")
@@ -331,6 +335,8 @@ model Mandate {
   expectedCap        Decimal   @map("expected_cap") @db.Decimal(78, 0)
   expectedPeriod     Int       @map("expected_period")
   expectedMaxCycles  Int       @map("expected_max_cycles")
+  /// ADR 0008: the plan's retry_days or the override given with the sign_url, fixed at creation.
+  retryDays          Int       @default(3) @map("retry_days")
   /// Set on activation.
   chainMandateId     Decimal?  @map("chain_mandate_id") @db.Decimal(78, 0)
   payerAddress       String?   @map("payer_address")
@@ -534,6 +540,9 @@ model Payout {
   completedAt    DateTime? @map("completed_at")
   createdAt      DateTime  @default(now()) @map("created_at")
   updatedAt      DateTime  @updatedAt @map("updated_at")
+
+  merchant Merchant           @relation(fields: [merchantId], references: [id], onDelete: Restrict, onUpdate: Restrict, map: "payout_merchant_fkey")
+  ledgerTx LedgerTransaction? @relation(fields: [ledgerTxId], references: [id], onDelete: Restrict, onUpdate: Restrict, map: "payout_ledger_tx_fkey")
 
   @@unique([merchantId, idempotencyKey])
   @@index([network, status])

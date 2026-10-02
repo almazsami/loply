@@ -111,6 +111,8 @@ describe('POST /v1/mandates', () => {
     expect((await s.newMandate({ network: 'bsc' })).body.error.code).toBe('network_not_available')
     expect((await s.newMandate({ token: 'USDC' })).body.error.code).toBe('token_not_in_plan')
     expect((await s.newMandate({ success_url: 'http://t.me/x' })).res.status).toBe(400)
+    expect((await s.newMandate({ retry_days: 6 })).body.error.code).toBe('retry_days_too_long')
+    expect((await s.newMandate({ retry_days: 0 })).body.retry_days).toBe(0)
     await s.call('DELETE', `/v1/plans/${s.plan.plan_id}`)
     expect((await s.newMandate()).body.error.code).toBe('plan_archived')
   })

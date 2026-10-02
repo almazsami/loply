@@ -37,7 +37,7 @@ describe('POST /v1/plans', () => {
     expect(res.status).toBe(201)
     const plan = await res.json()
     expect(plan.plan_id).toMatch(/^pl_[0-9a-f]{32}$/)
-    expect(plan).toMatchObject({ name: 'VPN Premium', amount: '4.00', period: 'monthly', fee_bearer: 'customer', max_charges: null, status: 'active' })
+    expect(plan).toMatchObject({ name: 'VPN Premium', amount: '4.00', period: 'monthly', fee_bearer: 'customer', max_charges: null, retry_days: 3, status: 'active' })
     expect(plan.networks.sort()).toEqual(['bsc', 'polygon'])
     expect(plan.pricing).toHaveLength(2)
     for (const p of plan.pricing) {
@@ -114,6 +114,9 @@ describe('POST /v1/plans', () => {
       [{ ...minimal, tokens: ['USDC'] }, 422, 'no_payment_options'],
       [{ ...minimal, amount: '0.10', fee_bearer: 'merchant' }, 422, 'price_too_low'],
       [{ ...minimal, amount: '0.10' }, 422, 'amount_above_cap'],
+      [{ ...minimal, retry_days: 6 }, 422, 'retry_days_too_long'], // monthly, tolerance 5 days: at most 5
+      [{ ...minimal, period: 'daily', retry_days: 1 }, 422, 'retry_days_too_long'],
+      [{ ...minimal, retry_days: -1 }, 400, 'invalid_request'],
       ['not json', 400, 'invalid_request'],
     ]
     for (const [body, status, code] of cases) {
@@ -127,7 +130,9 @@ describe('POST /v1/plans', () => {
     const m = await client()
     const res = await m.post('/v1/plans', { ...minimal, period: 'custom', period_custom_seconds: 86_400 })
     expect(res.status).toBe(201)
-    expect((await res.json()).period_custom_seconds).toBe(86_400)
+    const daily = await res.json()
+    expect(daily.period_custom_seconds).toBe(86_400)
+    expect(daily.retry_days).toBe(0) // no room for retries in a one-day period (ADR 0008)
   })
 })
 

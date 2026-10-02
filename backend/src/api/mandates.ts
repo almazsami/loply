@@ -33,6 +33,7 @@ const createSchema = z
       }, 'success_url must be an https URL')
       .optional(),
     metadata: metadataSchema.default({}),
+    retry_days: z.number().int().min(0).max(30).optional(),
   })
   .strict()
 
@@ -65,6 +66,7 @@ export function createMandateRoutes(opts: {
           customerRef: body.customer_ref,
           successUrl: body.success_url ?? null,
           metadata: body.metadata,
+          retryDays: body.retry_days ?? null,
         })
         return { status: 201, body: view(m) }
       } catch (e) {

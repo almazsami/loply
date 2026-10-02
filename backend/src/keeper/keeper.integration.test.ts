@@ -71,51 +71,42 @@ describe('the keeper on a real contract', () => {
     expect(c0!.attempts.filter((a) => a.status === 'mined')).toHaveLength(1)
   })
 
-  test('no money: nothing is sent; retried every 6 h for 5 days, then overdue; a manual retry recovers', async () => {
+  test('no money: nothing is sent; retried every 6 h; paid within the window, the calendar does not move', async () => {
     const w = await world()
     const md = await w.subscribe(0n)
     const n = await w.nonce()
     // Wall time: due dates are wall time, and other tests have pushed the chain clock months ahead.
-    let now = new Date()
+    const now = new Date()
     await w.keep(now)
     expect(await w.nonce()).toBe(n) // the free check stopped it: no gas burnt
     let [c] = await w.charges(md.id)
     expect(c).toMatchObject({ status: 'failed', failures: 1, lastReason: 'InsufficientBalance' })
     expect(c!.nextAttemptAt!.getTime() - now.getTime()).toBe(customerRetryMs)
-    // Not before the retry time.
     await w.keep(new Date(now.getTime() + customerRetryMs - 1000))
     expect((await w.charges(md.id))[0]!.failures).toBe(1)
-    while ((await w.charges(md.id))[0]!.status === 'failed') {
-      now = new Date((await w.charges(md.id))[0]!.nextAttemptAt!.getTime())
-      await w.keep(now)
-    }
+    const later = new Date(now.getTime() + customerRetryMs)
+    await w.keep(later)
     ;[c] = await w.charges(md.id)
-    expect(c!.status).toBe('overdue')
-    expect(now.getTime() - c!.firstFailedAt!.getTime()).toBeGreaterThanOrEqual(retryWindowMs)
-    expect(await w.nonce()).toBe(n)
-    await w.worker()
-    expect((await prisma.mandate.findUniqueOrThrow({ where: { id: md.id } })).status).toBe('overdue')
-    expect(await w.events()).toEqual(['mandate.activated', 'charge.failed', 'charge.overdue'])
+    expect(c).toMatchObject({ status: 'failed', failures: 2 })
+    expect(await w.events()).toEqual(['mandate.activated', 'charge.failed'])
 
-    // The customer tops up; the merchant retries by hand.
+    // Inside the 3-day window: the customer tops up, the merchant retries by hand.
     await md.mint(10n * ONE)
-    const retried = await w.call('POST', `/v1/charges/${c!.id}/retry`)
-    expect(retried.status).toBe('failed')
-    await w.keep(now)
+    expect((await w.call('POST', `/v1/charges/${c!.id}/retry`)).status).toBe('failed')
+    await w.keep(later)
     await w.worker()
     expect((await w.charges(md.id))[0]!.status).toBe('completed')
     const after = await prisma.mandate.findUniqueOrThrow({ where: { id: md.id } })
     expect(after.status).toBe('active')
-    expect((await w.events()).at(-1)).toBe('charge.completed')
-    // ADR 0007: paid after a refusal, so the next period starts from the payment, not from the old calendar.
-    expect(after.billingAnchorCycle).toBe(0)
-    expect(Math.abs(after.billingAnchorAt!.getTime() - Date.now())).toBeLessThan(60_000)
-    expect(after.nextChargeAt!.getTime()).toBeGreaterThan(Date.now() + 27 * DAY * 1000)
+    // ADR 0008: the next charge stays on the original calendar: the delay is not given away.
+    const { chargeDueAt } = await import('../billing/periods')
+    expect(after.nextChargeAt!.toISOString()).toBe(chargeDueAt(md.firstChargeAt!, 1, 'monthly', 30 * DAY).toISOString())
   })
 
-  test('a whole period without payment ends the subscription; nothing is charged later', async () => {
+  test('not paid within retry_days: cancelled, charge.overdue and mandate.cancelled; nothing charged later', async () => {
     const w = await world()
     const md = await w.subscribe(0n)
+    expect(md.retryDays).toBe(3)
     let now = new Date()
     while (['scheduled', 'failed'].includes((await w.charges(md.id))[0]?.status ?? 'scheduled')) {
       await w.keep(now)
@@ -123,15 +114,12 @@ describe('the keeper on a real contract', () => {
       if (c.nextAttemptAt) now = new Date(c.nextAttemptAt.getTime())
     }
     const c = (await w.charges(md.id))[0]!
-    expect(c.status).toBe('overdue')
-    // Retries ended after 5 days: still within the month, so the merchant may retry by hand.
-    expect((await prisma.mandate.findUniqueOrThrow({ where: { id: md.id } })).status).toBe('overdue')
-    await w.keep(new Date(c.dueAt.getTime() + 30 * DAY * 1000 + 1000))
-    const m = await prisma.mandate.findUniqueOrThrow({ where: { id: md.id } })
-    expect(m).toMatchObject({ status: 'cancelled', cancelledBy: 'unpaid' })
+    // Every 6 h for 3 days: attempts at 0, 6, ..., 72 h.
+    expect(c).toMatchObject({ status: 'overdue', failures: 13 })
+    expect(now.getTime() - c.firstFailedAt!.getTime()).toBe(72 * 3600 * 1000)
+    expect(await prisma.mandate.findUniqueOrThrow({ where: { id: md.id } })).toMatchObject({ status: 'cancelled', cancelledBy: 'unpaid' })
     expect(await w.events()).toEqual(['mandate.activated', 'charge.failed', 'charge.overdue', 'mandate.cancelled'])
-    const retry = await w.call('POST', `/v1/charges/${c.id}/retry`)
-    expect(retry.error.code).toBe('mandate_not_active')
+    expect((await w.call('POST', `/v1/charges/${c.id}/retry`)).error.code).toBe('mandate_not_active')
     await md.mint(100n * ONE)
     await w.keep(new Date(c.dueAt.getTime() + 90 * DAY * 1000))
     expect(await w.charges(md.id)).toHaveLength(1)
@@ -246,7 +234,8 @@ describe('the keeper on a real contract', () => {
     const n = await w.nonce()
     await w.keep()
     expect(await w.nonce()).toBe(n)
-    expect((await w.charges(other.id))[0]).toMatchObject({ status: 'overdue', lastReason: 'cap_below_price' })
+    // A refusal like any other (ADR 0008): retried while the window is open.
+    expect((await w.charges(other.id))[0]).toMatchObject({ status: 'failed', lastReason: 'cap_below_price' })
   })
 
   test('a charge nobody ordered stops the keeper until a person clears it', async () => {

@@ -5,7 +5,7 @@ import type { DbClient } from '../db'
 import { Prisma } from '../generated/prisma/client'
 import { newId } from '../api/secrets'
 import { recordEvent } from '../webhooks/outbox'
-import { onchainPeriodSeconds } from './periods'
+import { maxRetryDays, onchainPeriodSeconds } from './periods'
 
 type Tx = Prisma.TransactionClient
 type MandateRow = Prisma.MandateGetPayload<{ include: { plan: true } }>
@@ -44,6 +44,7 @@ export function mandateView(m: MandateRow, networks: EvmNetwork[], checkoutBaseU
     payer_address: m.payerAddress,
     charges_done: m.chargesDone,
     max_charges: m.plan.maxCharges,
+    retry_days: m.retryDays,
     next_charge_at: m.status === 'active' ? (m.nextChargeAt?.toISOString() ?? null) : null,
     activated_at: m.activatedAt?.toISOString() ?? null,
     cancelled_at: m.cancelledAt?.toISOString() ?? null,
@@ -61,6 +62,8 @@ export type CreateMandateInput = {
   customerRef: string
   successUrl: string | null
   metadata: Record<string, unknown>
+  /** ADR 0008: overrides the plan's retry_days for this sign_url. */
+  retryDays?: number | null
 }
 
 /** Creates a pending mandate with its sign_url, inside the caller's transaction (idempotent POST). */
@@ -75,6 +78,9 @@ export async function createPendingMandate(tx: Tx, input: CreateMandateInput) {
     throw new MandateError(input.token ? 'token_not_in_plan' : 'token_required', input.token ? 'The plan is not offered in this token' : 'The plan has several tokens on this network: name one')
   }
   const merchant = await tx.merchant.findUniqueOrThrow({ where: { id: input.merchantId } })
+  const expectedPeriod = onchainPeriodSeconds(plan.periodSeconds, merchant.periodToleranceSeconds)
+  const maxRetry = maxRetryDays(plan.periodSeconds, expectedPeriod)
+  if (input.retryDays != null && input.retryDays > maxRetry) throw new MandateError('retry_days_too_long', `retry_days can be at most ${maxRetry} for this plan`)
   const token = randomBytes(18).toString('base64url')
   return tx.mandate.create({
     data: {
@@ -92,8 +98,9 @@ export async function createPendingMandate(tx: Tx, input: CreateMandateInput) {
       linkExpiresAt: new Date(Date.now() + linkLifetimeMs),
       expectedPrice: price.price,
       expectedCap: price.cap,
-      expectedPeriod: onchainPeriodSeconds(plan.periodSeconds, merchant.periodToleranceSeconds),
+      expectedPeriod,
       expectedMaxCycles: plan.maxCharges ?? 0,
+      retryDays: Math.min(input.retryDays ?? plan.retryDays, maxRetry),
     },
     include: { plan: true },
   })
