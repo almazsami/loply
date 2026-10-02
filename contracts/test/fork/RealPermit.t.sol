@@ -136,3 +136,51 @@ contract PolygonUsdt0PermitForkTest is RealPermitFork {
         );
     }
 }
+
+/// @notice USDT on BNB Chain has no permit (research §1): createMandateWithSig must fall back to an
+///         existing allowance and ignore a permit the token cannot take.
+contract BscUsdtNoPermitForkTest is Test {
+    function test_Fork_PermitlessTokenUsesAllowance() public {
+        string memory url = vm.envOr("BSC_RPC_URL", string(""));
+        if (bytes(url).length == 0) vm.skip(true);
+        vm.createSelectFork(url);
+        IERC20 usdt = IERC20(0x55d398326f99059fF775485246999027B3197955); // BSC-USD, ADR 0004
+        (address payer, uint256 key) = makeAddrAndKey("fork-payer");
+        address admin = makeAddr("admin");
+        LoplyMandates mandates =
+            new LoplyMandates(admin, makeAddr("keeper"), makeAddr("guardian"), makeAddr("treasury"));
+        vm.prank(admin);
+        mandates.setTokenAllowed(address(usdt), true);
+        deal(address(usdt), payer, 100e18);
+        vm.prank(payer);
+        usdt.approve(address(mandates), type(uint256).max);
+
+        LoplyMandates.MandateTerms memory t = LoplyMandates.MandateTerms({
+            token: address(usdt),
+            price: 4e18,
+            capPerPeriod: 8e18,
+            period: 25 days,
+            maxCycles: 0,
+            expiry: uint40(block.timestamp + 365 days),
+            checkoutRef: keccak256("bsc-fork")
+        });
+        uint256 deadline = block.timestamp + 30 minutes;
+        bytes32 structHash =
+            keccak256(abi.encode(mandates.MANDATE_AUTHORIZATION_TYPEHASH(), payer, t, uint256(0), deadline));
+        bytes32 domain = keccak256(
+            abi.encode(
+                keccak256("EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)"),
+                keccak256("LoplyMandates"),
+                keccak256("1"),
+                block.chainid,
+                address(mandates)
+            )
+        );
+        (uint8 v, bytes32 r, bytes32 s) = vm.sign(key, keccak256(abi.encodePacked("\x19\x01", domain, structHash)));
+        LoplyMandates.PermitSig memory junk =
+            LoplyMandates.PermitSig(type(uint256).max, deadline, 27, bytes32(uint256(1)), bytes32(uint256(2)));
+        vm.prank(makeAddr("relayer"));
+        uint256 id = mandates.createMandateWithSig(payer, t, 0, deadline, abi.encodePacked(r, s, v), junk);
+        assertEq(mandates.getMandate(id).payer, payer);
+    }
+}

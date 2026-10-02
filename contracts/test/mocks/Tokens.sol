@@ -270,3 +270,63 @@ contract PlainDelegate {
         return 1;
     }
 }
+
+/// @dev EIP-1271 wallets that misbehave: revert, answer garbage, or burn all gas.
+contract BadWallet1271 {
+    uint8 public immutable mode; // 0 revert, 1 garbage, 2 burn gas
+
+    constructor(uint8 mode_) {
+        mode = mode_;
+    }
+
+    function isValidSignature(bytes32, bytes calldata) external view returns (bytes4) {
+        if (mode == 0) revert("no");
+        if (mode == 1) {
+            assembly ("memory-safe") {
+                mstore(0, 0x1626ba7e00000000000000000000000000000000000000000000000000000000)
+                return(0, 3) // too short to be a valid answer
+            }
+        }
+        uint256 x;
+        while (gasleft() > 1000) x++;
+        return bytes4(uint32(x));
+    }
+}
+
+/// @dev EIP-7702 delegate that speaks EIP-1271 for the delegating EOA's own key only.
+contract Delegate1271 {
+    function isValidSignature(bytes32 hash, bytes calldata signature) external view returns (bytes4) {
+        (address recovered,,) = ECDSA.tryRecoverCalldata(hash, signature);
+        return recovered == address(this) ? this.isValidSignature.selector : bytes4(0xffffffff);
+    }
+}
+
+interface ICreateMandate {
+    function createMandate(address, uint256, uint256, uint32, uint16, uint40, bytes32) external returns (uint256);
+}
+
+/// @dev Whitelisted token whose permit tries to re-enter the mandates contract.
+contract ReentrantPermitToken is ERC20 {
+    address public target;
+    bool public reentered;
+
+    constructor() ERC20("Reentrant", "RE") {}
+
+    function setTarget(address t) external {
+        target = t;
+    }
+
+    function mint(address to, uint256 amount) external {
+        _mint(to, amount);
+    }
+
+    function permit(address owner, address spender, uint256 value, uint256, uint8, bytes32, bytes32) external {
+        _approve(owner, spender, value);
+        try ICreateMandate(target)
+            .createMandate(address(this), 1, 1, 1 days, 0, uint40(block.timestamp + 1 days), 0) returns (
+            uint256
+        ) {
+            reentered = true;
+        } catch {}
+    }
+}

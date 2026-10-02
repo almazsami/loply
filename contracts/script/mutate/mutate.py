@@ -60,6 +60,7 @@ M_ALL = [
  ("sig: no 1271 fallback", "return payer.code.length != 0 && SignatureChecker", "return false && SignatureChecker"),
  ("sig: 1271 only for contracts", "if (err == ECDSA.RecoverError.NoError && recovered == payer) return true;", "if (payer.code.length == 0 && err == ECDSA.RecoverError.NoError && recovered == payer) return true;"),
  ("sig: recover error ignored", "if (err == ECDSA.RecoverError.NoError && recovered == payer) return true;", "if (recovered == payer) return true;"),
+ ("sig: reentrant", "    ) external whenNotPaused nonReentrant returns (uint256 mandateId) {\n        if (block.timestamp > deadline)", "    ) external whenNotPaused returns (uint256 mandateId) {\n        if (block.timestamp > deadline)"),
  ("anyone can veto", "        if (msg.sender != guardian && msg.sender != owner()) revert NotGuardianOrOwner();\n        address cancelled", "        address cancelled"),
 ]
 M = [m for m in M_ALL if len(sys.argv) < 2 or m[0] in sys.argv[1:]]

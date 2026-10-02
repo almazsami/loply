@@ -6,7 +6,14 @@ import {Nonces} from "@openzeppelin/contracts/utils/Nonces.sol";
 import {IERC20Permit} from "@openzeppelin/contracts/token/ERC20/extensions/IERC20Permit.sol";
 import {Base} from "./Base.t.sol";
 import {LoplyMandates} from "../src/LoplyMandates.sol";
-import {PermitToken, Wallet1271, PlainDelegate} from "./mocks/Tokens.sol";
+import {
+    PermitToken,
+    Wallet1271,
+    PlainDelegate,
+    BadWallet1271,
+    Delegate1271,
+    ReentrantPermitToken
+} from "./mocks/Tokens.sol";
 
 /// @notice createMandateWithSig: a mandate the payer signed off-chain, sent and paid for by someone
 ///         else (ADR 0005, Polygon). Spec §4 `createMandateWithSig`.
@@ -434,5 +441,125 @@ contract CreateWithSigTest is Base {
         vm.prank(relayer);
         vm.expectRevert(LoplyMandates.NotPayer.selector);
         mandates.updateCap(id, CAP);
+    }
+    // ------------------------------------------------------------------ from the security review (stage 5a)
+
+    function test_NonceNotBurntOnRevert() public {
+        LoplyMandates.MandateTerms memory t = _terms();
+        bytes memory sig = _signed(t);
+        vm.expectRevert(LoplyMandates.InsufficientAllowance.selector);
+        _send(t, sig, _noPermit());
+        assertEq(mandates.nonces(signer), 0, "a reverted call keeps the nonce");
+        // The very same signature works once the allowance is there.
+        _send(t, sig, _permit(signerKey, signer, type(uint256).max));
+        assertEq(mandates.nonces(signer), 1);
+    }
+
+    function test_FrontRunnerCopyCreatesTheSameMandateOnce() public {
+        LoplyMandates.MandateTerms memory t = _terms();
+        bytes memory sig = _signed(t);
+        LoplyMandates.PermitSig memory p = _permit(signerKey, signer, type(uint256).max);
+        uint256 deadline = block.timestamp + 1 hours;
+        vm.prank(stranger);
+        uint256 id = mandates.createMandateWithSig(signer, t, 0, deadline, sig, p);
+        assertEq(mandates.getMandate(id).payer, signer, "the copy still makes the signer the payer");
+        vm.expectRevert(abi.encodeWithSelector(Nonces.InvalidAccountNonce.selector, signer, 1));
+        _send(t, sig, p);
+        assertEq(mandates.mandateCount(), 1);
+    }
+
+    function test_GarbagePermitWithoutAllowanceRevertsAndKeepsNonce() public {
+        LoplyMandates.MandateTerms memory t = _terms();
+        bytes memory sig = _signed(t);
+        LoplyMandates.PermitSig memory junk = LoplyMandates.PermitSig(
+            type(uint256).max, block.timestamp + 1 hours, 27, bytes32(uint256(1)), bytes32(uint256(2))
+        );
+        vm.expectRevert(LoplyMandates.InsufficientAllowance.selector);
+        _send(t, sig, junk);
+        assertEq(mandates.nonces(signer), 0);
+        _send(t, sig, _permit(signerKey, signer, type(uint256).max));
+        assertEq(mandates.mandateCount(), 1);
+    }
+
+    function test_MisbehavingEip1271WalletsAreRejected() public {
+        LoplyMandates.MandateTerms memory t = _terms();
+        uint256 deadline = block.timestamp + 1 hours;
+        for (uint8 mode; mode < 3; ++mode) {
+            BadWallet1271 wallet = new BadWallet1271(mode);
+            bytes memory sig = _sign(signerKey, _digest(address(wallet), t, 0, deadline));
+            vm.expectRevert(LoplyMandates.InvalidSignature.selector);
+            _sendAs(address(wallet), t, 0, deadline, sig, _noPermit());
+        }
+    }
+
+    function test_Eip7702DelegateWith1271KeepsOwnKeyAndRejectsOthers() public {
+        Delegate1271 delegate = new Delegate1271();
+        vm.etch(signer, abi.encodePacked(hex"ef0100", address(delegate)));
+        vm.prank(signer);
+        pusd.approve(address(mandates), type(uint256).max);
+        LoplyMandates.MandateTerms memory t = _terms();
+        (, uint256 otherKey) = makeAddrAndKey("other");
+        bytes memory foreign = _sign(otherKey, _digest(signer, t, 0, block.timestamp + 1 hours));
+        vm.expectRevert(LoplyMandates.InvalidSignature.selector);
+        _send(t, foreign, _noPermit());
+        uint256 id = _send(t, _signed(t), _noPermit());
+        assertEq(mandates.getMandate(id).payer, signer);
+    }
+
+    function test_CompactAndOverlongSignaturesRejected() public {
+        LoplyMandates.MandateTerms memory t = _terms();
+        uint256 deadline = block.timestamp + 1 hours;
+        (uint8 v, bytes32 r, bytes32 s) = vm.sign(signerKey, _digest(signer, t, 0, deadline));
+        bytes32 vs = bytes32(uint256(s) | (uint256(v - 27) << 255));
+        LoplyMandates.PermitSig memory p = _permit(signerKey, signer, type(uint256).max);
+        vm.expectRevert(LoplyMandates.InvalidSignature.selector);
+        _sendAs(signer, t, 0, deadline, abi.encodePacked(r, vs), p); // 64 bytes, EIP-2098
+        vm.expectRevert(LoplyMandates.InvalidSignature.selector);
+        _sendAs(signer, t, 0, deadline, abi.encodePacked(r, s, v, uint8(0)), p); // 66 bytes
+    }
+
+    function test_StoredMandateHasExactlyTheSignedTerms() public {
+        LoplyMandates.MandateTerms memory t = _terms();
+        uint256 id = _send(t, _signed(t), _permit(signerKey, signer, type(uint256).max));
+        LoplyMandates.Mandate memory m = mandates.getMandate(id);
+        assertEq(m.payer, signer);
+        assertEq(m.token, t.token);
+        assertEq(m.price, t.price);
+        assertEq(m.capPerPeriod, t.capPerPeriod);
+        assertEq(m.period, t.period);
+        assertEq(m.maxCycles, t.maxCycles);
+        assertEq(m.expiry, t.expiry);
+        assertEq(m.windowStart, 0);
+        assertEq(m.cyclesDone, 0);
+        assertEq(m.chargedInWindow, 0);
+        assertEq(uint8(m.status), uint8(LoplyMandates.MandateStatus.Active));
+    }
+
+    function test_Eip712DomainIsWhatWalletsSign() public view {
+        (bytes1 fields, string memory name, string memory version, uint256 chainId, address verifying, bytes32 salt,) =
+            mandates.eip712Domain();
+        assertEq(fields, hex"0f");
+        assertEq(name, "LoplyMandates");
+        assertEq(version, "1");
+        assertEq(chainId, block.chainid);
+        assertEq(verifying, address(mandates));
+        assertEq(salt, bytes32(0));
+    }
+
+    function test_PermitCannotReenter() public {
+        ReentrantPermitToken re = new ReentrantPermitToken();
+        re.setTarget(address(mandates));
+        re.mint(signer, 100 * ONE);
+        vm.prank(admin);
+        mandates.setTokenAllowed(address(re), true);
+        LoplyMandates.MandateTerms memory t = _terms();
+        t.token = address(re);
+        bytes memory sig = _signed(t);
+        LoplyMandates.PermitSig memory p = LoplyMandates.PermitSig(
+            type(uint256).max, block.timestamp + 1 hours, 27, bytes32(uint256(1)), bytes32(uint256(2))
+        );
+        _send(t, sig, p);
+        assertFalse(re.reentered(), "the guard stops a nested createMandate from the token");
+        assertEq(mandates.mandateCount(), 1);
     }
 }

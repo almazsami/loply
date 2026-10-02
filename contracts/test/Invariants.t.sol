@@ -13,6 +13,7 @@ contract Handler is Test {
     address internal admin;
 
     address[] public payers;
+    uint256[] internal payerKeys;
     uint256[] public ids;
 
     // ghost state, rebuilt only from Charged events
@@ -28,8 +29,9 @@ contract Handler is Test {
         keeper = keeper_;
         admin = admin_;
         for (uint256 i; i < 4; ++i) {
-            address p = makeAddr(string(abi.encodePacked("payer", i)));
+            (address p, uint256 k) = makeAddrAndKey(string(abi.encodePacked("payer", i)));
             payers.push(p);
+            payerKeys.push(k);
             usdt.mint(p, 1_000_000e6);
             vm.prank(p);
             usdt.approve(address(mandates), type(uint256).max);
@@ -54,6 +56,57 @@ contract Handler is Test {
         ) {
             ids.push(id);
         } catch {}
+    }
+
+    /// @dev The sponsored path (ADR 0005) must keep every invariant the payer's own path keeps.
+    function createWithSig(uint256 payerSeed, uint96 cap, uint32 period, uint16 maxCharges, uint32 ttl) external {
+        uint256 i = payerSeed % payers.length;
+        address p = payers[i];
+        LoplyMandates.MandateTerms memory t = LoplyMandates.MandateTerms({
+            token: address(usdt),
+            price: bound(cap, 2, 1_000e6),
+            capPerPeriod: 0,
+            period: uint32(bound(period, 1 days, 60 days)),
+            maxCycles: uint16(bound(maxCharges, 0, 5)),
+            expiry: uint40(block.timestamp + bound(ttl, 1, 400 days)),
+            checkoutRef: 0
+        });
+        t.capPerPeriod = t.price;
+        uint256 nonce = mandates.nonces(p);
+        uint256 deadline = block.timestamp + 1 hours;
+        bytes memory sig = _sigFor(i, t, nonce, deadline);
+        LoplyMandates.PermitSig memory none;
+        vm.prank(makeAddr("relayer"));
+        try mandates.createMandateWithSig(p, t, nonce, deadline, sig, none) returns (uint256 id) {
+            if (mandates.getMandate(id).payer != p) violations++;
+            ids.push(id);
+        } catch {}
+    }
+
+    function _sigFor(uint256 i, LoplyMandates.MandateTerms memory t, uint256 nonce, uint256 deadline)
+        internal
+        view
+        returns (bytes memory)
+    {
+        bytes32 structHash =
+            keccak256(abi.encode(mandates.MANDATE_AUTHORIZATION_TYPEHASH(), payers[i], t, nonce, deadline));
+        bytes32 domain = _domain();
+        (uint8 v, bytes32 r, bytes32 s) =
+            vm.sign(payerKeys[i], keccak256(abi.encodePacked("\x19\x01", domain, structHash)));
+        return abi.encodePacked(r, s, v);
+    }
+
+    function _domain() internal view returns (bytes32) {
+        (, string memory name, string memory version, uint256 chainId, address verifying,,) = mandates.eip712Domain();
+        return keccak256(
+            abi.encode(
+                keccak256("EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)"),
+                keccak256(bytes(name)),
+                keccak256(bytes(version)),
+                chainId,
+                verifying
+            )
+        );
     }
 
     function charge(uint256 idSeed, uint256 amount) external {
