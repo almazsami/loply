@@ -113,7 +113,10 @@ export function createKeeper(opts: KeeperOptions) {
     await prisma.$transaction(async (tx) => {
       const first = charge.firstFailedAt ?? now
       const failures = charge.failures + 1
-      const overdue = now.getTime() >= first.getTime() + retryWindowMs
+      // ADR 0007: retries for 5 days or one period, whichever is shorter.
+      const mandate = await tx.mandate.findUniqueOrThrow({ where: { id: charge.mandateId }, include: { plan: true } })
+      const window = Math.min(retryWindowMs, mandate.plan.periodSeconds * 1000)
+      const overdue = now.getTime() >= first.getTime() + window
       await tx.charge.update({
         where: { id: charge.id },
         data: {
@@ -350,17 +353,44 @@ export function createKeeper(opts: KeeperOptions) {
     return true
   }
 
+  /**
+   * ADR 0007: a whole period without payment ends the subscription. An overdue charge whose period
+   * is over (due date + one period) cancels its mandate, reason `unpaid`; it is never charged later.
+   */
+  async function endUnpaid(now: Date) {
+    const overdue = await prisma.mandate.findMany({ where: { network: network.id, status: 'overdue' }, include: { plan: true } })
+    let ended = 0
+    for (const m of overdue) {
+      const open = await prisma.charge.findFirst({ where: { mandateId: m.id, status: { in: ['overdue', 'failed'] } }, orderBy: { cycle: 'desc' } })
+      if (!open || now.getTime() < open.dueAt.getTime() + m.plan.periodSeconds * 1000) continue
+      await prisma.$transaction(async (tx) => {
+        const { count } = await tx.mandate.updateMany({ where: { id: m.id, status: 'overdue' }, data: { status: 'cancelled', cancelledBy: 'unpaid', cancelledAt: now, nextChargeAt: null } })
+        if (count === 0) return
+        await tx.charge.updateMany({ where: { id: open.id, status: 'failed' }, data: { status: 'overdue', nextAttemptAt: null } })
+        await recordEvent(tx, {
+          merchantId: m.merchantId,
+          type: 'mandate.cancelled',
+          dedupKey: `mandate.cancelled:${m.id}`,
+          data: { mandate_id: m.id, plan_id: m.planId, customer_ref: m.customerRef, status: 'cancelled', cancelled_by: 'unpaid', charges_done: m.chargesDone, max_charges: m.plan.maxCharges, metadata: m.metadata },
+        })
+        ended++
+      })
+    }
+    return ended
+  }
+
   /** One keeper step. Safe to call any number of times. */
   async function tick(now = new Date()) {
     const halted = await haltReason()
     if (halted) return { halted }
+    await endUnpaid(now)
     if (await resolveInFlight(now)) return { inFlight: true }
     const scheduled = await schedule(now)
     const attempted = await attemptNext(now)
     return { scheduled, attempted }
   }
 
-  return { tick, schedule, attemptNext, resolveInFlight, haltReason, fitToCap }
+  return { tick, schedule, attemptNext, resolveInFlight, haltReason, fitToCap, endUnpaid }
 }
 
 export type Keeper = ReturnType<typeof createKeeper>

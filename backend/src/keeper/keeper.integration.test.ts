@@ -75,7 +75,8 @@ describe('the keeper on a real contract', () => {
     const w = await world()
     const md = await w.subscribe(0n)
     const n = await w.nonce()
-    let now = await chainNow()
+    // Wall time: due dates are wall time, and other tests have pushed the chain clock months ahead.
+    let now = new Date()
     await w.keep(now)
     expect(await w.nonce()).toBe(n) // the free check stopped it: no gas burnt
     let [c] = await w.charges(md.id)
@@ -103,8 +104,37 @@ describe('the keeper on a real contract', () => {
     await w.keep(now)
     await w.worker()
     expect((await w.charges(md.id))[0]!.status).toBe('completed')
-    expect((await prisma.mandate.findUniqueOrThrow({ where: { id: md.id } })).status).toBe('active')
+    const after = await prisma.mandate.findUniqueOrThrow({ where: { id: md.id } })
+    expect(after.status).toBe('active')
     expect((await w.events()).at(-1)).toBe('charge.completed')
+    // ADR 0007: paid after a refusal, so the next period starts from the payment, not from the old calendar.
+    expect(after.billingAnchorCycle).toBe(0)
+    expect(Math.abs(after.billingAnchorAt!.getTime() - Date.now())).toBeLessThan(60_000)
+    expect(after.nextChargeAt!.getTime()).toBeGreaterThan(Date.now() + 27 * DAY * 1000)
+  })
+
+  test('a whole period without payment ends the subscription; nothing is charged later', async () => {
+    const w = await world()
+    const md = await w.subscribe(0n)
+    let now = new Date()
+    while (['scheduled', 'failed'].includes((await w.charges(md.id))[0]?.status ?? 'scheduled')) {
+      await w.keep(now)
+      const c = (await w.charges(md.id))[0]!
+      if (c.nextAttemptAt) now = new Date(c.nextAttemptAt.getTime())
+    }
+    const c = (await w.charges(md.id))[0]!
+    expect(c.status).toBe('overdue')
+    // Retries ended after 5 days: still within the month, so the merchant may retry by hand.
+    expect((await prisma.mandate.findUniqueOrThrow({ where: { id: md.id } })).status).toBe('overdue')
+    await w.keep(new Date(c.dueAt.getTime() + 30 * DAY * 1000 + 1000))
+    const m = await prisma.mandate.findUniqueOrThrow({ where: { id: md.id } })
+    expect(m).toMatchObject({ status: 'cancelled', cancelledBy: 'unpaid' })
+    expect(await w.events()).toEqual(['mandate.activated', 'charge.failed', 'charge.overdue', 'mandate.cancelled'])
+    const retry = await w.call('POST', `/v1/charges/${c.id}/retry`)
+    expect(retry.error.code).toBe('mandate_not_active')
+    await md.mint(100n * ONE)
+    await w.keep(new Date(c.dueAt.getTime() + 90 * DAY * 1000))
+    expect(await w.charges(md.id)).toHaveLength(1)
   })
 
   test('crash after signing, before broadcast: the same bytes go out once, one charge', async () => {
@@ -261,6 +291,12 @@ describe('the keeper on a real contract', () => {
     expect((await w.charges(md.id))[0]!.status).toBe('blocked')
     expect(await w.available()).toBe(0n)
     expect(await w.events()).toEqual(['mandate.activated', 'charge.blocked'])
+    // ADR 0007 decision 2: the subscription stops; the next period is not charged.
+    expect((await prisma.mandate.findUniqueOrThrow({ where: { id: md.id } })).status).toBe('blocked')
+    // (The keeper also charges other tests' mandates on this network, so count this mandate's charges.)
+    await warp(40 * DAY)
+    await w.keep(new Date(Date.now() + 40 * DAY * 1000))
+    expect(await w.charges(md.id)).toHaveLength(1)
   })
 
   test('the plan ends after max_charges: exhausted, one mandate.exhausted', async () => {

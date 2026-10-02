@@ -195,6 +195,8 @@ export function createMandateProcessor(opts: {
         activatedAt: now,
         // ADR 0002, decision 5: the first charge right after activation.
         firstChargeAt: now,
+        billingAnchorAt: now,
+        billingAnchorCycle: 0,
         nextChargeAt: now,
       },
       include: { plan: true },

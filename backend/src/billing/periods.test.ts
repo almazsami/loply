@@ -46,16 +46,19 @@ describe('periods (ADR 0002)', () => {
   })
 })
 
-describe('next due date after a payment (no catch-up charges)', async () => {
-  const { nextDue } = await import('./settlement')
-  test('on time: the calendar from the first charge', () => {
-    const first = new Date('2027-01-31T00:00:00Z')
-    expect(nextDue(first, 0, 'monthly', 30 * day, new Date('2027-01-31T00:05:00Z')).toISOString()).toBe('2027-02-28T00:00:00.000Z')
-    expect(nextDue(first, 1, 'monthly', 30 * day, new Date('2027-03-03T00:00:00Z')).toISOString()).toBe('2027-03-31T00:00:00.000Z')
+describe('the calendar after a payment (ADR 0007)', async () => {
+  const { scheduleAfter } = await import('./settlement')
+  const anchor = { billingAnchorAt: new Date('2027-01-31T00:00:00Z'), billingAnchorCycle: 0 }
+  test('paid on the first try: the calendar of the anchor (31 Jan → 28 Feb → 31 Mar)', () => {
+    expect(scheduleAfter(anchor, 0, false, new Date('2027-01-31T00:05:00Z'), 'monthly', 30 * day).nextChargeAt.toISOString()).toBe('2027-02-28T00:00:00.000Z')
+    const r = scheduleAfter(anchor, 1, false, new Date('2027-02-28T00:01:00Z'), 'monthly', 30 * day)
+    expect(r).toEqual({ ...anchor, nextChargeAt: new Date('2027-03-31T00:00:00.000Z') })
   })
-  test('January paid in March: next is April, not February and March at once', () => {
-    const first = new Date('2027-01-10T00:00:00Z')
-    expect(nextDue(first, 0, 'monthly', 30 * day, new Date('2027-03-15T12:00:00Z')).toISOString()).toBe('2027-04-15T12:00:00.000Z')
-    expect(nextDue(new Date('2027-01-01T00:00:00Z'), 0, 'daily', day, new Date('2027-01-05T08:00:00Z')).toISOString()).toBe('2027-01-06T08:00:00.000Z')
+  test('paid after a refusal: the period restarts at the payment, and so does the calendar', () => {
+    const late = scheduleAfter(anchor, 1, true, new Date('2027-03-10T12:00:00Z'), 'monthly', 30 * day)
+    expect(late).toEqual({ billingAnchorAt: new Date('2027-03-10T12:00:00Z'), billingAnchorCycle: 1, nextChargeAt: new Date('2027-04-10T12:00:00.000Z') })
+    // The next on-time payment follows the new anchor.
+    expect(scheduleAfter(late, 2, false, new Date('2027-04-10T12:01:00Z'), 'monthly', 30 * day).nextChargeAt.toISOString()).toBe('2027-05-10T12:00:00.000Z')
+    expect(scheduleAfter({ billingAnchorAt: new Date('2027-01-01T00:00:00Z'), billingAnchorCycle: 0 }, 0, true, new Date('2027-01-01T18:00:00Z'), 'daily', day).nextChargeAt.toISOString()).toBe('2027-01-02T18:00:00.000Z')
   })
 })

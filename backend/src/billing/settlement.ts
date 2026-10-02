@@ -40,15 +40,21 @@ function chargesLeft(input: { allowance: bigint; amount: bigint; expiry: number;
 }
 
 /**
- * The next due date after charge `cycle` was paid. On schedule: the calendar from the first charge.
- * Paid more than a period late (overdue and retried, or the keeper was down): missed periods are
- * not charged after the fact; the schedule restarts one period after the payment. Without this a
- * customer who pays a January charge in March would be charged February and March at once.
- * Interim rule of 2026-10-02, awaiting the owner's decision (AGENTS.md §7).
+ * The calendar after charge `cycle` was paid (ADR 0007). Paid on the first try: the next due date
+ * stays on the calendar of the anchor. Paid after a refusal (a retry, automatic or by hand): the
+ * period restarts at the payment, the anchor moves there. Missed periods are never charged later.
  */
-export function nextDue(firstChargeAt: Date, cycle: number, period: Period, nominal: number, paidAt: Date) {
-  const onSchedule = chargeDueAt(firstChargeAt, cycle + 1, period, nominal)
-  return onSchedule.getTime() > paidAt.getTime() ? onSchedule : chargeDueAt(paidAt, 1, period, nominal)
+export function scheduleAfter(
+  m: { billingAnchorAt: Date; billingAnchorCycle: number },
+  cycle: number,
+  paidAfterRefusal: boolean,
+  paidAt: Date,
+  period: Period,
+  nominal: number,
+) {
+  const anchorAt = paidAfterRefusal ? paidAt : m.billingAnchorAt
+  const anchorCycle = paidAfterRefusal ? cycle : m.billingAnchorCycle
+  return { billingAnchorAt: anchorAt, billingAnchorCycle: anchorCycle, nextChargeAt: chargeDueAt(anchorAt, cycle + 1 - anchorCycle, period, nominal) }
 }
 
 export function createSettlement(opts: {
@@ -129,21 +135,32 @@ export function createSettlement(opts: {
       const chargesDone = before.chargesDone + 1
       const exhausted = before.plan.maxCharges !== null && chargesDone >= before.plan.maxCharges
       const live = before.status === 'active' || before.status === 'overdue'
+      const next = scheduleAfter(
+        { billingAnchorAt: before.billingAnchorAt ?? before.firstChargeAt!, billingAnchorCycle: before.billingAnchorCycle },
+        c.cycle,
+        c.failures > 0,
+        new Date(),
+        before.plan.period as Period,
+        before.plan.periodSeconds,
+      )
       const m = await tx.mandate.update({
         where: { id: before.id },
         data: {
           chargesDone,
-          ...(live
-            ? exhausted
-              ? { status: 'exhausted', nextChargeAt: null }
-              : { status: 'active', nextChargeAt: nextDue(before.firstChargeAt!, c.cycle, before.plan.period as Period, before.plan.periodSeconds, new Date()) }
-            : {}),
+          ...(!live
+            ? {}
+            : result === 'fail'
+              ? // ADR 0007 decision 2: a wallet that failed AML is not charged again until a person looks.
+                { status: 'blocked', nextChargeAt: null }
+              : exhausted
+                ? { status: 'exhausted', nextChargeAt: null }
+                : { status: 'active', ...next }),
         },
         include: { plan: true },
       })
       const type = result === 'pass' ? 'charge.completed' : 'charge.blocked'
       await recordEvent(tx, { merchantId: c.merchantId, type, dedupKey: `${type}:${c.id}`, data: await chargeView(tx, c, m, networks) })
-      if (live && exhausted) {
+      if (live && exhausted && result === 'pass') {
         await recordEvent(tx, {
           merchantId: m.merchantId,
           type: 'mandate.exhausted',
