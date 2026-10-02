@@ -17,7 +17,7 @@ case "$network" in
   # is near zero: pinning the tip at the network minimum makes a deploy ~2x cheaper in faucet POL.
   polygon-amoy) chain_id=80002; rpc="${RPC_URL:-https://polygon-amoy-bor-rpc.publicnode.com}"; explorer="https://amoy.polygonscan.com"; payer_gas="0.01ether"; gas_args=(--with-gas-price 26gwei --priority-gas-price 25gwei) ;;
   anvil)        chain_id=31337; rpc="${RPC_URL:-http://127.0.0.1:8545}"; explorer=""; payer_gas="0.05ether"; gas_args=() ;;
-  *) echo "usage: $0 <bsc-testnet|polygon-amoy|anvil> <deploy|mandate|charge|stray>" >&2; exit 2 ;;
+  *) echo "usage: $0 <bsc-testnet|polygon-amoy|anvil> <deploy|mandate|charge|stray|sweep>  (charge <mandate> <amount> [chargeRef]; stray|sweep <amount>)" >&2; exit 2 ;;
 esac
 
 env_file="${LOPLY_TESTNET_ENV:-$HOME/.loply/testnet.env}"
@@ -74,12 +74,17 @@ case "$action" in
     id=$(cast call "$MANDATES_ADDRESS" 'mandateCount()(uint256)' --rpc-url "$rpc")
     echo "Mandate created. Backend reference:"; echo "  $network:$MANDATES_ADDRESS:$id"; link "$MANDATES_ADDRESS"
     ;;
-  charge|stray)
+  charge|stray|sweep)
     [[ -r "$deployment" ]] || { echo "$deployment not found; run deploy first." >&2; exit 1; }
     export MANDATES_ADDRESS=$(jq -r .mandates "$deployment") TOKEN_ADDRESS=$(jq -r .token "$deployment") TREASURY_ADDRESS=$(jq -r .treasury "$deployment")
     if [[ "$action" == charge ]]; then
       export MANDATE_ID="${3:?mandate id}" AMOUNT="${4:?amount in minimal units}"; sig="run()"; who=$KEEPER_ADDRESS
+      [[ -n "${5:-}" ]] && export CHARGE_REF="$5"
       key_env=(KEEPER_PRIVATE_KEY="$KEEPER_PRIVATE_KEY")
+    elif [[ "$action" == sweep ]]; then
+      [[ -n "${PAYOUT_ADDRESS:-}" ]] || { echo "PAYOUT_ADDRESS missing in $env_file" >&2; exit 1; }
+      export AMOUNT="${3:?amount in minimal units}" PAYOUT_ADDRESS; sig="runSweep()"; who=$TREASURY_ADDRESS
+      key_env=(TREASURY_PRIVATE_KEY="$TREASURY_PRIVATE_KEY")
     else
       export AMOUNT="${3:?amount in minimal units}"; sig="runStray()"; who=$PAYER_ADDRESS
       key_env=(PAYER_PRIVATE_KEY="$PAYER_PRIVATE_KEY")
@@ -89,11 +94,12 @@ case "$action" in
     echo "Simulating..."
     env "${key_env[@]}" forge script script/TestCharge.s.sol --sig "$sig" --rpc-url "$rpc" --quiet
     echo "Broadcasting..."
-    # x2 gas: the contract reverts with OutOfGas() when too little gas is left for the transfer
-    # (anti-griefing, spec §5), and forge's estimate lands just under that reserve (seen 2026-09-29).
-    env "${key_env[@]}" forge script script/TestCharge.s.sol --sig "$sig" --rpc-url "$rpc" --broadcast --slow --quiet --gas-estimate-multiplier 200 ${gas_args[@]+"${gas_args[@]}"}
+    # x3 gas: the contract reverts with OutOfGas() unless 100k gas is left right before the token
+    # transfer (TRANSFER_GAS_RESERVE, spec §5). x2 was not enough for a first charge on Amoy
+    # (2026-10-01: limit 144k, 82k left at the transfer). The keeper sizes it as estimate + reserve.
+    env "${key_env[@]}" forge script script/TestCharge.s.sol --sig "$sig" --rpc-url "$rpc" --broadcast --slow --quiet --gas-estimate-multiplier 300 ${gas_args[@]+"${gas_args[@]}"}
     tx=$(jq -r '.transactions[-1].hash' "broadcast/TestCharge.s.sol/$chain_id/${sig%()}-latest.json" 2>/dev/null || true)
     echo "Sent: $tx"; [[ -n "$explorer" && -n "$tx" ]] && echo "  $explorer/tx/$tx" || true
     ;;
-  *) echo "usage: $0 <bsc-testnet|polygon-amoy|anvil> <deploy|mandate|charge|stray>" >&2; exit 2 ;;
+  *) echo "usage: $0 <bsc-testnet|polygon-amoy|anvil> <deploy|mandate|charge|stray|sweep>  (charge <mandate> <amount> [chargeRef]; stray|sweep <amount>)" >&2; exit 2 ;;
 esac

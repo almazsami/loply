@@ -217,14 +217,15 @@ export function createEvmReader(network: EvmNetwork, witnesses?: PublicClient[])
     const getLogs = (filter: Record<string, unknown>) =>
       client.request({ method: 'eth_getLogs', params: [{ ...filter, ...range } as never] }) as Promise<RawLog[]>
 
-    const [contractLogs, transferLogs] = await Promise.all([
+    const treasuryTopics = (side: 'from' | 'to') =>
+      [...treasuries].map((t) => encodeEventTopics({ abi: [erc20TransferEventAbi], args: { [side]: t } })[side === 'from' ? 1 : 2]!)
+    const noTransfers = treasuries.size === 0 || tokens.length === 0
+    const [contractLogs, transferLogs, outflowLogs] = await Promise.all([
       getLogs({ address: mandates }),
-      treasuries.size === 0 || tokens.length === 0
-        ? Promise.resolve([] as RawLog[])
-        : getLogs({
-            address: tokens,
-            topics: [transferSelector, null, [...treasuries].map((t) => encodeEventTopics({ abi: [erc20TransferEventAbi], args: { to: t } })[2]!)],
-          }),
+      noTransfers ? Promise.resolve([] as RawLog[]) : getLogs({ address: tokens, topics: [transferSelector, null, treasuryTopics('to')] }),
+      // Money leaving a treasury: one more call per range, ~43k a month per network at the final
+      // pass pace, inside Ankr's free quota with the rest (confirmation spec §8).
+      noTransfers ? Promise.resolve([] as RawLog[]) : getLogs({ address: tokens, topics: [transferSelector, treasuryTopics('from')] }),
     ])
 
     const hashAt = new Map<bigint, string>()
@@ -265,6 +266,13 @@ export function createEvmReader(network: EvmNetwork, witnesses?: PublicClient[])
         continue
       }
       out.push({ ...pos, event: { kind: 'treasury_inflow', ...t } })
+    }
+    for (const log of outflowLogs) {
+      const pos = position(log, from, to, new Set(tokens))
+      oneFork(pos.block)
+      const t = decodeTransfer(log)
+      if (!treasuries.has(t.from)) throw new ChainUnavailableError(`${network.id}: node returned a log outside the filter`)
+      out.push({ ...pos, event: { kind: 'treasury_outflow', ...t } })
     }
     out.sort((x, y) => (x.block.number === y.block.number ? x.logIndex - y.logIndex : x.block.number < y.block.number ? -1 : 1))
     return out
@@ -318,7 +326,8 @@ export function createEvmReader(network: EvmNetwork, witnesses?: PublicClient[])
         const log = receipt.logs.find((l) => l.logIndex === logIndex)
         if (!log) throw new ChainUnavailableError(`${network.id}: receipt has no log ${logIndex}`)
         const raw = { ...log, blockNumber: numberToHex(log.blockNumber), logIndex: numberToHex(log.logIndex) } as unknown as RawLog
-        const event = o.event.kind === 'treasury_inflow' ? { kind: 'treasury_inflow' as const, ...decodeTransfer(raw) } : decodeMandateLog(raw)
+        const kind = o.event.kind
+        const event = kind === 'treasury_inflow' || kind === 'treasury_outflow' ? { kind, ...decodeTransfer(raw) } : decodeMandateLog(raw)
         if (canonical(event) !== canonical(o.event)) throw new ChainUnavailableError(`${network.id}: receipt log differs`)
         if (o.event.kind === 'treasury_inflow') {
           // A stray transfer must not be the token leg of a charge whose Charged log went missing.

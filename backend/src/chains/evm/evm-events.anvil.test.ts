@@ -69,6 +69,22 @@ test('a transfer to the treasury outside a mandate is a separate unexplained inf
   expect(inflow!.to).toBe(f.accounts.treasury.address)
 })
 
+test('tokens leaving the treasury are an outflow, confirmed by the receipt; charges are not outflows', async () => {
+  const id = await f.createFundedMandate()
+  await f.node.send(f.charge(id, PRICE, f.ref(41)))
+  const from = (await head()) + 1n
+  const payout = f.accounts.guardian.address
+  await f.node.send(f.treasuryTransfer(payout, ONE))
+  await f.node.send(f.charge(id, ONE, f.ref(42)))
+  const events = await adapter().events(from, await head())
+  expect(kinds(events)).toEqual(['treasury_outflow', 'charged'])
+  const [out] = only(events, 'treasury_outflow')
+  expect(out!.from).toBe(f.accounts.treasury.address)
+  expect(out!.to).toBe(payout)
+  expect(out!.amount).toBe(ONE)
+  await adapter().verify(events[0]!)
+})
+
 test('a batch reports each charge and each refusal, and no inflow for its own transfers', async () => {
   const id = await f.createFundedMandate()
   const from = (await head()) + 1n

@@ -106,6 +106,8 @@ export type ChainEvent =
   | { kind: 'treasury_changed'; previousTreasury: Address; newTreasury: Address }
   /** Tokens reached a treasury in a transaction with no matching `Charged`: nobody's money yet. */
   | { kind: 'treasury_inflow'; token: Address; from: Address; to: Address; amount: Units }
+  /** Tokens left a treasury. Only a planned sweep to our payout address explains it (ledger spec §3.2). */
+  | { kind: 'treasury_outflow'; token: Address; from: Address; to: Address; amount: Units }
 
 export type Observed = {
   network: NetworkId

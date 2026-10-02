@@ -11,6 +11,7 @@
     "dev": "bun run --cwd backend dev",
     "test": "bun run --cwd backend test",
     "typecheck": "bun run --cwd backend typecheck",
-    "confirmations": "bun run --cwd backend confirmations"
+    "confirmations": "bun run --cwd backend confirmations",
+    "ledger": "bun run --cwd backend ledger"
   }
 }

@@ -17,6 +17,7 @@ const network: EvmNetwork = validateNetwork({
   mandates,
   startBlock: null,
   treasuries: [],
+  payouts: [],
   tokens: {},
 })
 

@@ -42,6 +42,8 @@ export type EvmNetwork = {
    * no `Charged` event explains is recorded as `unattributed`.
    */
   treasuries: readonly Address[]
+  /** Our payout addresses. A sweep from a treasury may only go here (ledger-and-aml-spec §3.2). */
+  payouts: readonly Address[]
   tokens: Partial<Record<TokenSymbol, TokenConfig>>
 }
 
@@ -60,6 +62,8 @@ const catalog: Record<NetworkId, Omit<EvmNetwork, 'rpcUrls'> & { defaultRpcUrls:
     mandates: null,
     startBlock: null,
     treasuries: [],
+    // Not created yet: a mainnet payout address comes with stage 8 (who signs, AGENTS.md).
+    payouts: [],
     tokens: {
       // Binance-Peg USDT. USDC on BNB is deliberately absent (ADR 0004).
       USDT: { address: '0x55d398326f99059fF775485246999027B3197955', decimals: 18 },
@@ -80,6 +84,8 @@ const catalog: Record<NetworkId, Omit<EvmNetwork, 'rpcUrls'> & { defaultRpcUrls:
     mandates: null,
     startBlock: null,
     treasuries: [],
+    // Not created yet: a mainnet payout address comes with stage 8 (who signs, AGENTS.md).
+    payouts: [],
     tokens: {
       USDT: { address: '0xc2132D05D31c914a87C6611C10748AEb04B58e8F', decimals: 6 },
       // Native Circle USDC; bridged USDC.e (0x2791...4174) must never be used (ADR 0004).
@@ -98,6 +104,8 @@ const catalog: Record<NetworkId, Omit<EvmNetwork, 'rpcUrls'> & { defaultRpcUrls:
     mandates: '0x671c297D970e37d12214bF7723b7892c544732d0',
     startBlock: 133674293n,
     treasuries: ['0x40e2Ccc53eCc3C2f61E628A01031143774B0af20'],
+    // Test payout key of 2026-10-01 (~/.loply/testnet.env, PAYOUT_ADDRESS).
+    payouts: ['0x3039D4Cb7De36d92D7290A1C2B201EDF11374816'],
     tokens: {
       // Worthless TestUSD standing in for USDT; 6 decimals like USDT on Polygon.
       USDT: { address: '0xFdB1590f1E35D1243f1d62E63b6997bfcB471021', decimals: 6 },
@@ -121,6 +129,8 @@ const catalog: Record<NetworkId, Omit<EvmNetwork, 'rpcUrls'> & { defaultRpcUrls:
     mandates: '0x671c297D970e37d12214bF7723b7892c544732d0',
     startBlock: 48781737n,
     treasuries: ['0x40e2Ccc53eCc3C2f61E628A01031143774B0af20'],
+    // Test payout key of 2026-10-01 (~/.loply/testnet.env, PAYOUT_ADDRESS).
+    payouts: ['0x3039D4Cb7De36d92D7290A1C2B201EDF11374816'],
     tokens: {
       USDT: { address: '0xFdB1590f1E35D1243f1d62E63b6997bfcB471021', decimals: 6 },
     },
@@ -211,6 +221,7 @@ export function validateNetwork(network: EvmNetwork): EvmNetwork {
     ...network,
     mandates: network.mandates === null ? null : checkedAddress(`${network.id} mandates`, network.mandates),
     treasuries: network.treasuries.map((t, i) => checkedAddress(`${network.id} treasury ${i}`, t)),
+    payouts: network.payouts.map((t, i) => checkedAddress(`${network.id} payout ${i}`, t)),
     tokens,
   }
 }

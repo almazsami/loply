@@ -68,6 +68,10 @@ export async function deployFixture(id: 'polygon-amoy' | 'bsc-testnet' = 'polygo
     strayTransfer(amount: bigint) {
       return onToken('payer', 'transfer', [treasury.address, amount])
     },
+    /** Tokens leaving the treasury, e.g. a sweep to the payout address. */
+    treasuryTransfer(to: Address, amount: bigint) {
+      return onToken('treasury', 'transfer', [to, amount])
+    },
     stop: () => node.stop(),
   }
 }
