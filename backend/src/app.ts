@@ -6,6 +6,7 @@ import type { ChainAdapter } from './chains/adapter'
 import type { EvmNetwork } from './chains/networks'
 import type { DbClient } from './db'
 import { createMerchantApi, type MerchantApiOptions } from './api/routes'
+import { createCheckoutRoutes, type CheckoutOptions } from './checkout/routes'
 import { createInternalMandateRoutes } from './http/mandates'
 import { createReadinessProbe } from './http/readiness'
 
@@ -16,13 +17,15 @@ type CreateAppOptions = {
   exposeInternal?: boolean
   /** The signed merchant API at /v1; absent when no secrets key is configured. */
   merchantApi?: MerchantApiOptions
+  /** The payer's checkout API at /checkout (stage 5a); public, no API key. */
+  checkout?: CheckoutOptions
 }
 
 export function isLoopbackHost(host: string) {
   return host === '127.0.0.1' || host === 'localhost' || host === '::1'
 }
 
-export function createApp({ prisma, chains = new Map(), exposeInternal = false, merchantApi }: CreateAppOptions) {
+export function createApp({ prisma, chains = new Map(), exposeInternal = false, merchantApi, checkout }: CreateAppOptions) {
   const app = new Hono()
 
   app.use(secureHeaders())
@@ -41,6 +44,7 @@ export function createApp({ prisma, chains = new Map(), exposeInternal = false, 
   )
 
   if (merchantApi) app.route('/v1', createMerchantApi(merchantApi))
+  if (checkout) app.route('/checkout', createCheckoutRoutes(checkout))
 
   if (exposeInternal) {
     // Security review stage 3, #9: a proxy next to the backend, or a page that rebinds its domain

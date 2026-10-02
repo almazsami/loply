@@ -159,3 +159,90 @@ export const loplyMandatesKeeperAbi = [
     outputs: [{ name: 'succeeded', type: 'uint256' }],
   },
 ] as const
+
+/** Checkout (stage 5a): creating a mandate, by the payer or by signature (ADR 0005), and its nonces. */
+export const loplyMandatesCheckoutAbi = [
+  {
+    type: 'function',
+    name: 'createMandate',
+    stateMutability: 'nonpayable',
+    inputs: [
+      { name: 'token', type: 'address' },
+      { name: 'price', type: 'uint256' },
+      { name: 'capPerPeriod', type: 'uint256' },
+      { name: 'period', type: 'uint32' },
+      { name: 'maxCycles', type: 'uint16' },
+      { name: 'expiry', type: 'uint40' },
+      { name: 'checkoutRef', type: 'bytes32' },
+    ],
+    outputs: [{ name: 'mandateId', type: 'uint256' }],
+  },
+  {
+    type: 'function',
+    name: 'createMandateWithSig',
+    stateMutability: 'nonpayable',
+    inputs: [
+      { name: 'payer', type: 'address' },
+      {
+        name: 'terms',
+        type: 'tuple',
+        components: [
+          { name: 'token', type: 'address' },
+          { name: 'price', type: 'uint256' },
+          { name: 'capPerPeriod', type: 'uint256' },
+          { name: 'period', type: 'uint32' },
+          { name: 'maxCycles', type: 'uint16' },
+          { name: 'expiry', type: 'uint40' },
+          { name: 'checkoutRef', type: 'bytes32' },
+        ],
+      },
+      { name: 'nonce', type: 'uint256' },
+      { name: 'deadline', type: 'uint256' },
+      { name: 'signature', type: 'bytes' },
+      {
+        name: 'permit',
+        type: 'tuple',
+        components: [
+          { name: 'value', type: 'uint256' },
+          { name: 'deadline', type: 'uint256' },
+          { name: 'v', type: 'uint8' },
+          { name: 'r', type: 'bytes32' },
+          { name: 's', type: 'bytes32' },
+        ],
+      },
+    ],
+    outputs: [{ name: 'mandateId', type: 'uint256' }],
+  },
+  { type: 'function', name: 'nonces', stateMutability: 'view', inputs: [{ name: 'owner', type: 'address' }], outputs: [{ name: '', type: 'uint256' }] },
+] as const
+
+/** EIP-712 type the payer signs for createMandateWithSig; must equal MANDATE_AUTHORIZATION_TYPEHASH. */
+export const mandateAuthorizationTypes = {
+  MandateAuthorization: [
+    { name: 'payer', type: 'address' },
+    { name: 'token', type: 'address' },
+    { name: 'price', type: 'uint256' },
+    { name: 'capPerPeriod', type: 'uint256' },
+    { name: 'period', type: 'uint32' },
+    { name: 'maxCycles', type: 'uint16' },
+    { name: 'expiry', type: 'uint40' },
+    { name: 'checkoutRef', type: 'bytes32' },
+    { name: 'nonce', type: 'uint256' },
+    { name: 'deadline', type: 'uint256' },
+  ],
+} as const
+
+/** ERC-20 calls of checkout: approve, and EIP-2612 nonces of permit tokens. */
+export const erc20CheckoutAbi = [
+  {
+    type: 'function',
+    name: 'approve',
+    stateMutability: 'nonpayable',
+    inputs: [
+      { name: 'spender', type: 'address' },
+      { name: 'value', type: 'uint256' },
+    ],
+    outputs: [{ type: 'bool' }],
+  },
+  { type: 'function', name: 'nonces', stateMutability: 'view', inputs: [{ name: 'owner', type: 'address' }], outputs: [{ type: 'uint256' }] },
+] as const

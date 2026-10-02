@@ -104,6 +104,8 @@ describe('validateNetwork', () => {
     payouts: [],
     tokens: {},
     tariff: { commissionPpm: 5_000, transactionFeeCents: 10, capMultiplierBps: 20_000 },
+    checkoutGas: 'sponsored',
+    sponsorLimits: { perMerchantPerDay: 200, perDay: 2_000 },
   }
   const usdt = '0xc2132D05D31c914a87C6611C10748AEb04B58e8F' as const
 

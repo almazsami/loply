@@ -1,0 +1,147 @@
+import { Hono, type Context, type MiddlewareHandler } from 'hono'
+import { getConnInfo } from 'hono/bun'
+import { getAddress, isAddress } from 'viem'
+import { z } from 'zod'
+
+import { formatUnits } from '../billing/pricing'
+import type { EvmNetwork } from '../chains/networks'
+import type { DbClient } from '../db'
+import type { CheckoutChain, Terms } from './chain'
+import { findByToken, offersOf, offerView, pageView, visibleStatus } from './page'
+
+/**
+ * The payer's side (docs/specs/checkout.md): public, no API key. The link token is the only
+ * credential and opening it only shows (§3); every action that changes something is checked
+ * again where it happens.
+ */
+
+export type CheckoutOptions = {
+  prisma: DbClient
+  networks: EvmNetwork[]
+  /** Free reads per network id; a network without one cannot be checked (and is not offered). */
+  chains: Map<string, CheckoutChain>
+  now?: () => Date
+  limits?: { perIpPerMinute?: number; perLinkPerMinute?: number }
+}
+
+/** Gas the payer must hold over the estimate: prices move between the check and the signature. */
+const gasMarginBps = 15_000n
+
+const checkSchema = z
+  .object({
+    network: z.enum(['bsc', 'polygon']),
+    token: z.enum(['USDT', 'USDC']),
+    payer: z.string().refine((a) => isAddress(a, { strict: false }), 'payer must be an address'),
+  })
+  .strict()
+
+export function createCheckoutRoutes(opts: CheckoutOptions) {
+  const { prisma, networks } = opts
+  const now = opts.now ?? (() => new Date())
+  const routes = new Hono()
+  routes.use(fixedWindowLimit('ip', opts.limits?.perIpPerMinute ?? 120, (c) => clientIp(c), now))
+  routes.use('/:token/*', fixedWindowLimit('link', opts.limits?.perLinkPerMinute ?? 60, (c) => c.req.param('token') ?? '', now))
+  routes.use('/:token', fixedWindowLimit('link', opts.limits?.perLinkPerMinute ?? 60, (c) => c.req.param('token') ?? '', now))
+
+  routes.get('/:token', async (c) => {
+    const m = await findByToken(prisma, c.req.param('token'))
+    if (!m) return notFound(c)
+    c.header('Cache-Control', 'no-store')
+    return c.json(await pageView(prisma, m, networks, now()))
+  })
+
+  routes.post('/:token/check', async (c) => {
+    const m = await findByToken(prisma, c.req.param('token'))
+    if (!m) return notFound(c)
+    const parsed = checkSchema.safeParse(await c.req.json().catch(() => null))
+    if (!parsed.success) return c.json({ error: { code: 'invalid_request', message: 'network, token and payer are required' } }, 400)
+    const at = now()
+    if (visibleStatus(m, at) !== 'pending') return c.json({ error: { code: 'not_pending', message: 'This link is not waiting for a signature' } }, 409)
+    const offer = offersOf(m, networks).find((o) => o.network.chain === parsed.data.network && o.price.token === parsed.data.token)
+    const chain = offer && opts.chains.get(offer.network.id)
+    if (!offer || !chain) return c.json({ error: { code: 'offer_not_available', message: 'This network and token are not offered for this link' } }, 422)
+
+    const payer = getAddress(parsed.data.payer)
+    const view = offerView(m, offer.price, offer.network, at, false)
+    const amount = BigInt(offer.price.amount.toFixed(0))
+    const halted = await prisma.chainHalt.findUnique({ where: { network: offer.network.id } })
+    const usesPermit = view.sign.permit !== null
+    let state
+    try {
+      state = await chain.payerState(payer, view.token_address, usesPermit)
+    } catch {
+      return c.json({ error: { code: 'chain_unavailable', message: 'The network does not answer; try again in a minute' } }, 503)
+    }
+    const problems: string[] = []
+    if (halted) problems.push('network_paused')
+    if (state.balance < amount) problems.push('insufficient_balance')
+    const hasAllowance = state.allowance >= amount
+    // Sponsored (Polygon): the payer pays nothing when the token takes a permit or the allowance is
+    // already there. Otherwise, and on BNB always, the payer's own transactions need gas (ADR 0005).
+    const sponsored = view.gas === 'sponsored' && (usesPermit || hasAllowance)
+    let nativeNeeded: bigint | null = null
+    if (!sponsored) {
+      const terms: Terms = { ...view.sign.terms, price: BigInt(view.sign.terms.price), capPerPeriod: BigInt(view.sign.terms.capPerPeriod) }
+      try {
+        const gas = await chain.payerGas(payer, terms, !hasAllowance)
+        if ('revert' in gas) problems.push(gas.revert === 'simulation_failed' ? 'simulation_failed' : `simulation_failed:${gas.revert}`)
+        else {
+          nativeNeeded = (gas.wei * gasMarginBps) / 10_000n
+          if (state.native < nativeNeeded) problems.push('insufficient_gas')
+        }
+      } catch {
+        return c.json({ error: { code: 'chain_unavailable', message: 'The network does not answer; try again in a minute' } }, 503)
+      }
+    }
+    return c.json({
+      network: offer.network.chain,
+      token: offer.price.token,
+      path: sponsored ? 'sponsored' : 'payer',
+      needs_approve: !sponsored && !hasAllowance,
+      balance: formatUnits(state.balance, offer.price.decimals),
+      customer_pays: view.customer_pays,
+      native: sponsored ? null : { balance_wei: state.native.toString(), needed_wei: nativeNeeded?.toString() ?? null },
+      mandate_nonce: state.mandateNonce.toString(),
+      permit_nonce: state.permitNonce?.toString() ?? null,
+      problems,
+      ready: problems.length === 0,
+    })
+  })
+
+  routes.notFound((c) => notFound(c))
+  return routes
+}
+
+function notFound(c: Context) {
+  return c.json({ error: { code: 'not_found', message: 'This link does not exist' } }, 404)
+}
+
+/** The peer address as Bun saw it; behind a proxy the deploy must pass the client address (stage 10). */
+function clientIp(c: Context) {
+  try {
+    return getConnInfo(c).remote.address ?? 'unknown'
+  } catch {
+    return 'unknown'
+  }
+}
+
+/** Fixed one-minute windows in this process's memory, like the merchant API's (api/service.ts). */
+function fixedWindowLimit(scope: string, limit: number, keyOf: (c: Context) => string, now: () => Date): MiddlewareHandler {
+  const windows = new Map<string, { start: number; count: number }>()
+  return async (c, next) => {
+    const t = now().getTime()
+    const start = t - (t % 60_000)
+    const key = keyOf(c)
+    let w = windows.get(key)
+    if (!w || w.start !== start) {
+      w = { start, count: 0 }
+      windows.set(key, w)
+      if (windows.size > 50_000) for (const [k, v] of windows) if (v.start !== start) windows.delete(k)
+    }
+    if (++w.count > limit) {
+      c.header('Retry-After', String(Math.max(1, Math.ceil((start + 60_000 - t) / 1000))))
+      return c.json({ error: { code: 'rate_limited', message: `Too many requests (${scope})` } }, 429)
+    }
+    await next()
+  }
+}

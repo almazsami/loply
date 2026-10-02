@@ -18,7 +18,21 @@ export type TokenConfig = {
   address: Address
   /** Minimal units per token = 10^decimals. Never hard-code this anywhere else. */
   decimals: number
+  /**
+   * EIP-2612 domain of the token, when checkout may use it (ADR 0005: Polygon only). `salt`: the
+   * domain has `salt` = chain id instead of `chainId` (USDT0, research checkout-wallets-and-gas §1).
+   */
+  permit?: { name: string; version: string; domain: 'chainId' | 'salt' }
 }
+
+/**
+ * Who pays the gas of signing a mandate at checkout (ADR 0005). `payer`: the customer, with one
+ * small top-up of native coin per link on request; `sponsored`: the customer signs, we send.
+ */
+export type CheckoutGas = 'payer' | 'sponsored'
+
+/** Daily ceilings of what checkout spends on customers' gas (ADR 0005), counted in actions. */
+export type SponsorLimits = { perMerchantPerDay: number; perDay: number }
 
 /**
  * Tariff of one network, ADR 0004: `commission` = price × commissionPpm / 1e6, rounded up to a whole
@@ -68,7 +82,11 @@ export type EvmNetwork = {
    * Amoy: 25 gwei, the value our testnet scripts have used since 2026-09-28 (contracts/script/testnet.sh).
    */
   minPriorityFeeWei?: bigint | null
+  checkoutGas: CheckoutGas
+  sponsorLimits: SponsorLimits
 }
+
+const standardSponsorLimits: SponsorLimits = { perMerchantPerDay: 200, perDay: 2_000 }
 
 const catalog: Record<NetworkId, Omit<EvmNetwork, 'rpcUrls'> & { defaultRpcUrls: string[] }> = {
   bsc: {
@@ -79,6 +97,8 @@ const catalog: Record<NetworkId, Omit<EvmNetwork, 'rpcUrls'> & { defaultRpcUrls:
     finality: 'finalized_tag',
     confirmQuorum: 2,
     tariff: standardTariff,
+    checkoutGas: 'payer',
+    sponsorLimits: standardSponsorLimits,
     // Only one free provider serves eth_getLogs without a key (2026-09-29: bnbchain dataseeds answer
     // "limit exceeded" even for 10 blocks; drpc free, zan, blastapi, meowrpc refuse or rate-limit).
     // Mainnet therefore needs RPC_URLS_BSC with a second provider and refuses to start without it.
@@ -101,6 +121,8 @@ const catalog: Record<NetworkId, Omit<EvmNetwork, 'rpcUrls'> & { defaultRpcUrls:
     finality: 'finalized_tag',
     confirmQuorum: 2,
     tariff: standardTariff,
+    checkoutGas: 'sponsored',
+    sponsorLimits: standardSponsorLimits,
     // Two independent providers at least: finality is decided only when they agree (evm-reader.ts).
     // Checked 2026-09-29: both answer chain 137 and agree on `finalized`. Not used: polygon-rpc.com
     // ("API key disabled"); 1rpc.io/matic (its `finalized` was ~1840 blocks, about an hour, behind -
@@ -112,9 +134,10 @@ const catalog: Record<NetworkId, Omit<EvmNetwork, 'rpcUrls'> & { defaultRpcUrls:
     // Not created yet: a mainnet payout address comes with stage 8 (who signs, AGENTS.md).
     payouts: [],
     tokens: {
-      USDT: { address: '0xc2132D05D31c914a87C6611C10748AEb04B58e8F', decimals: 6 },
+      // USDT0. Permit domain checked against the token on a fork, 2026-10-02 (contracts/test/fork/RealPermit.t.sol).
+      USDT: { address: '0xc2132D05D31c914a87C6611C10748AEb04B58e8F', decimals: 6, permit: { name: 'USDT0', version: '1', domain: 'salt' } },
       // Native Circle USDC; bridged USDC.e (0x2791...4174) must never be used (ADR 0004).
-      USDC: { address: '0x3c499c542cEF5E3811e1192ce70d8cC03d5c3359', decimals: 6 },
+      USDC: { address: '0x3c499c542cEF5E3811e1192ce70d8cC03d5c3359', decimals: 6, permit: { name: 'USD Coin', version: '2', domain: 'chainId' } },
     },
   },
   'bsc-testnet': {
@@ -125,6 +148,8 @@ const catalog: Record<NetworkId, Omit<EvmNetwork, 'rpcUrls'> & { defaultRpcUrls:
     finality: 'finalized_tag',
     confirmQuorum: 1,
     tariff: standardTariff,
+    checkoutGas: 'payer',
+    sponsorLimits: standardSponsorLimits,
     defaultRpcUrls: ['https://bsc-testnet-rpc.publicnode.com', 'https://data-seed-prebsc-1-s1.bnbchain.org:8545'],
     // Version 2 (createMandateWithSig, ADR 0005) of 2026-10-02, contracts/deployments/bsc-testnet.json.
     // Version 1 (0x671c…32d0, block 133674293) is in contracts/deployments/v1/; its mandates are
@@ -148,6 +173,8 @@ const catalog: Record<NetworkId, Omit<EvmNetwork, 'rpcUrls'> & { defaultRpcUrls:
     finality: 'finalized_tag',
     confirmQuorum: 1,
     tariff: standardTariff,
+    checkoutGas: 'sponsored',
+    sponsorLimits: standardSponsorLimits,
     minPriorityFeeWei: 25_000_000_000n,
     // rpc-amoy.polygon.technology failed its TLS handshake on 2026-09-28; kept as a fallback.
     defaultRpcUrls: [
@@ -257,6 +284,10 @@ export function validateNetwork(network: EvmNetwork): EvmNetwork {
   }
   if (!Number.isInteger(t.capMultiplierBps) || t.capMultiplierBps < 10_000 || t.capMultiplierBps > 50_000) {
     throw new NetworkConfigError(`${network.id}: capMultiplierBps must be 10000..50000, as in the contract`)
+  }
+  const l = network.sponsorLimits
+  if (!Number.isInteger(l.perMerchantPerDay) || !Number.isInteger(l.perDay) || l.perMerchantPerDay < 0 || l.perDay < l.perMerchantPerDay) {
+    throw new NetworkConfigError(`${network.id}: sponsorLimits must be integers, perDay >= perMerchantPerDay >= 0`)
   }
   return {
     ...network,
